@@ -38,6 +38,9 @@ type exitConnectError struct {
 func (e *exitConnectError) Error() string { return e.err.Error() }
 func (e *exitConnectError) Unwrap() error { return e.err }
 
+// ErrNoExitNodes means the DHT lookup found no exit node other than this one.
+var ErrNoExitNodes = errors.New("no exit nodes found in DHT")
+
 // handshakeTimeout bounds circuit negotiation so unresponsive peers fail fast.
 const handshakeTimeout = 15 * time.Second
 
@@ -102,7 +105,7 @@ func DialCircuit(ctx context.Context, ds *discovery.DiscoveryService, targetNetw
 		return nil, fmt.Errorf("exit node lookup failed: %w", exitErr)
 	}
 	if len(exits) == 0 {
-		return nil, errors.New("no exit nodes found in DHT")
+		return nil, ErrNoExitNodes
 	}
 	// Cryptographically shuffle exit list to randomise routing.
 	cryptoShuffle(exits)

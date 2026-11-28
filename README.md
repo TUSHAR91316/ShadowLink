@@ -4,7 +4,7 @@
 
 # 🛡️ ShadowLink — Decentralized Onion-Routed VPN
 
-[![Version](https://img.shields.io/badge/version-2.0.3--alpha-00ffff?style=for-the-badge&logo=shield&logoColor=black)](https://github.com/TUSHAR91316/ShadowLink)
+[![Version](https://img.shields.io/badge/version-2.0.3--beta.1-00ffff?style=for-the-badge&logo=shield&logoColor=black)](https://github.com/TUSHAR91316/ShadowLink)
 [![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://golang.org/)
 [![Flutter](https://img.shields.io/badge/Flutter-3.x-02569B?style=for-the-badge&logo=flutter&logoColor=white)](https://flutter.dev/)
 [![License](https://img.shields.io/badge/license-MIT-00ff88?style=for-the-badge)](LICENSE)

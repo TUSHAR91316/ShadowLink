@@ -26,6 +26,7 @@ type Stats struct {
 	activeCircuits atomic.Int64
 	served         atomic.Uint64
 	activeServed   atomic.Int64
+	direct         atomic.Bool
 
 	mu        sync.Mutex
 	lastError string
@@ -50,6 +51,9 @@ type Snapshot struct {
 	LastErrorAge   int64    `json:"last_error_age_s,omitempty"`
 	Uptime         int64    `json:"uptime_s"`
 	VPN            bool     `json:"vpn,omitempty"` // a device-wide TUN is attached (mobile)
+	// Direct is true while no other exit is online and this entry+exit node
+	// sends its own traffic straight out instead of through circuits.
+	Direct bool `json:"direct,omitempty"`
 }
 
 // WrapDialer counts circuits and the bytes that flow over them.
@@ -79,6 +83,9 @@ func (s *Stats) TrackServed() (done func()) {
 	return func() { once.Do(func() { s.activeServed.Add(-1) }) }
 }
 
+// SetDirect records whether this node's own traffic is bypassing circuits.
+func (s *Stats) SetDirect(v bool) { s.direct.Store(v) }
+
 func (s *Stats) setError(msg string) {
 	s.mu.Lock()
 	s.lastError = msg
@@ -96,6 +103,7 @@ func (s *Stats) Snapshot() Snapshot {
 		ActiveCircuits: s.activeCircuits.Load(),
 		Served:         s.served.Load(),
 		ActiveServed:   s.activeServed.Load(),
+		Direct:         s.direct.Load(),
 	}
 	s.mu.Lock()
 	if s.lastError != "" {

@@ -22,6 +22,7 @@ class NodeStats {
     this.rateUp = 0,
     this.rateDown = 0,
     this.vpn = false,
+    this.direct = false,
   });
 
   static const empty = NodeStats();
@@ -44,6 +45,10 @@ class NodeStats {
 
   /// Android: a device-wide VPN is routing every app.
   final bool vpn;
+
+  /// Desktop entry+exit: no other exit is online, so this device's own
+  /// traffic leaves directly from its IP instead of through circuits.
+  final bool direct;
 
   /// Bytes per second, computed by the app from consecutive samples.
   final double rateUp;
@@ -70,6 +75,7 @@ class NodeStats {
       lastErrorAge: asInt('last_error_age_s'),
       uptime: asInt('uptime_s'),
       vpn: json['vpn'] as bool? ?? false,
+      direct: json['direct'] as bool? ?? false,
     );
   }
 
@@ -98,6 +104,7 @@ class NodeStats {
       rateUp: rate(bytesUp, previous.bytesUp),
       rateDown: rate(bytesDown, previous.bytesDown),
       vpn: vpn,
+      direct: direct,
     );
   }
 

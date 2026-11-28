@@ -172,9 +172,16 @@ func main() {
 	if *isEntry {
 		log.Printf("Starting SOCKS5 proxy on 127.0.0.1:%d", *socksPort)
 
-		dialer := stats.WrapDialer(func(dialCtx context.Context, netwk, addr string) (net.Conn, error) {
+		circuitDial := func(dialCtx context.Context, netwk, addr string) (net.Conn, error) {
 			return network.DialCircuit(dialCtx, ds, netwk, addr)
-		})
+		}
+		if *isExit {
+			// Circuits never exit through this node itself. When it is the only exit
+			// online, send this device's own traffic straight out rather than failing
+			// every connection; the GUI is told so it can say so.
+			circuitDial = network.NewLocalExitFallback(ctx, ds, stats.SetDirect).Dial
+		}
+		dialer := stats.WrapDialer(circuitDial)
 
 		proxy, err := socks5.NewServer(*socksPort, socks5.DialerFunc(dialer))
 		if err != nil {

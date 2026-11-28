@@ -40,6 +40,13 @@ void main() {
       expect(NodeStats.fromJson({}).vpn, isFalse);
     });
 
+    test('reads the direct-egress flag and keeps it across rate updates', () {
+      final s = NodeStats.fromJson({'phase': 'ready', 'direct': true});
+      expect(s.direct, isTrue);
+      expect(s.withRatesFrom(NodeStats.empty, 1).direct, isTrue);
+      expect(NodeStats.fromJson({}).direct, isFalse);
+    });
+
     test('derives transfer rates from consecutive samples', () {
       const before = NodeStats(bytesDown: 1000, bytesUp: 500);
       const after = NodeStats(bytesDown: 3000, bytesUp: 500);

@@ -13,6 +13,7 @@ const internetSettingsPath = `Software\Microsoft\Windows\CurrentVersion\Internet
 
 // proxyBypass keeps loopback and intranet names off the proxy so local tools
 // (and the ShadowLink GUI itself) keep working while the proxy is on.
+// #nosec G101 -- these are proxy bypass patterns, not credentials.
 const proxyBypass = "localhost;127.*;[::1];<local>"
 
 // WinINet option codes used to tell running applications the settings changed.

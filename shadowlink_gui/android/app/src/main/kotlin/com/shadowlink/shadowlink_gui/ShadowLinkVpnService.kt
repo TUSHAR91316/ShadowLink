@@ -38,13 +38,12 @@ class ShadowLinkVpnService : VpnService() {
         private const val CHANNEL_ID = "shadowlink_connection"
         private const val NOTIFICATION_ID = 1080
 
-        // TUN interface. 10.111.222.0/30 and fd66:5c1a::/126 are private ranges
-        // unlikely to collide with real networks. The DNS address only needs to
-        // route into the tunnel: the engine answers every UDP/53 query itself.
+        // TUN interface. 10.111.222.0/30 is a private range unlikely to collide
+        // with real networks. The DNS address only needs to route into the
+        // tunnel: the engine answers every UDP/53 query itself.
         private const val MTU = 1500
         private const val TUN_V4 = "10.111.222.1"
         private const val TUN_DNS = "10.111.222.2"
-        private const val TUN_V6 = "fd66:5c1a::1"
 
         /** The running engine, shared with MainActivity for stats. */
         @Volatile
@@ -91,11 +90,15 @@ class ShadowLinkVpnService : VpnService() {
                 val tun = Builder()
                     .setSession("ShadowLink")
                     .setMtu(MTU)
+                    // IPv4 only. Exit nodes are not guaranteed to have IPv6, and the
+                    // userspace stack accepts each TCP flow before the circuit is
+                    // built, so an IPv6 flow the exit cannot reach looks to apps like
+                    // a connection that opens and then drops, not a failure to fall
+                    // back from. With no IPv6 address, route or DNS server on this
+                    // VPN, Android blocks IPv6 outright (we never call allowFamily),
+                    // so it cannot leak around the tunnel and apps use IPv4 at once.
                     .addAddress(TUN_V4, 30)
                     .addRoute("0.0.0.0", 0)
-                    .addAddress(TUN_V6, 126)
-                    // Route all IPv6 into the tunnel too, so it cannot leak around it.
-                    .addRoute("::", 0)
                     .addDnsServer(TUN_DNS)
                     // The engine's own peer-to-peer sockets must reach the network
                     // directly; routing them into the tunnel would loop forever.

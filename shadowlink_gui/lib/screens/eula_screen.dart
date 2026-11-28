@@ -102,7 +102,8 @@ class _EulaScreenState extends State<EulaScreen> {
                     ShadowLinkLogo(size: 38),
                     SizedBox(width: 12),
                     Expanded(
-                      child: Text('Welcome to ShadowLink', style: AppTheme.display),
+                      child: Text('Welcome to ShadowLink',
+                          style: AppTheme.display),
                     ),
                   ],
                 ),

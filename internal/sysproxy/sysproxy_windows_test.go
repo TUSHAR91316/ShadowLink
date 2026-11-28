@@ -72,7 +72,7 @@ func TestWindows_EnableDisableRoundTrip(t *testing.T) {
 	}
 
 	server, _, err = k.GetStringValue("ProxyServer")
-	if err != nil || server != "" {
+	if server != "" || (err != nil && err != registry.ErrNotExist) {
 		t.Errorf("expected ProxyServer=\"\", got %q (err: %v)", server, err)
 	}
 }

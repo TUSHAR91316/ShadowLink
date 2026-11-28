@@ -22,12 +22,14 @@ func EnableSOCKS5(host string, port int) error {
 	}
 
 	// 2. Set SOCKS host
+	// #nosec G204 -- host is passed as one argv element; no shell is invoked.
 	if err := exec.Command("gsettings", "set", "org.gnome.system.proxy.socks", "host", host).Run(); err != nil {
 		return fmt.Errorf("failed to set GNOME SOCKS host: %w", err)
 	}
 
 	// 3. Set SOCKS port
 	portStr := fmt.Sprintf("%d", port)
+	// #nosec G204 -- portStr is passed as one argv element; no shell is invoked.
 	if err := exec.Command("gsettings", "set", "org.gnome.system.proxy.socks", "port", portStr).Run(); err != nil {
 		return fmt.Errorf("failed to set GNOME SOCKS port: %w", err)
 	}

@@ -201,14 +201,7 @@ func handleExit(ctx context.Context, s libp2pnet.Stream) {
 	// Clear stream deadline for data streaming.
 	_ = s.SetDeadline(time.Time{})
 
-	// Use a context-aware dialer with connection timeout derived from parent ctx.
-	// Control refuses loopback/private/link-local targets so peers cannot use this
-	// exit to reach the operator's own machine or LAN (SSRF).
-	d := net.Dialer{Control: exitControl}
-	dialCtx, dialCancel := context.WithTimeout(ctx, handshakeTimeout)
-	defer dialCancel()
-
-	outConn, err := d.DialContext(dialCtx, "tcp", targetAddr)
+	outConn, err := dialEgress(ctx, targetAddr)
 	if err != nil {
 		log.Printf("Exit: failed to dial target: %v", redactTarget(err, targetAddr))
 		_ = s.Reset()
@@ -218,6 +211,16 @@ func handleExit(ctx context.Context, s libp2pnet.Stream) {
 
 	log.Printf("Exit: circuit active")
 	bridge(wrapper, outConn)
+}
+
+// dialEgress opens the exit's internet-side TCP connection to targetAddr.
+// Control refuses loopback/private/link-local targets so peers cannot use this
+// exit to reach the operator's own machine or LAN (SSRF).
+func dialEgress(ctx context.Context, targetAddr string) (net.Conn, error) {
+	d := net.Dialer{Control: exitControl}
+	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	return d.DialContext(dialCtx, "tcp", targetAddr)
 }
 
 // redactTarget strips the destination from dial errors before they are logged.

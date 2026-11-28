@@ -70,7 +70,7 @@ func (remoteResolver) Resolve(ctx context.Context, _ string) (context.Context, n
 func NewServer(port int, dialer DialerFunc) (*Server, error) {
 	if dialer == nil {
 		dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			log.Printf("SOCKS5: no dVPN circuit available — bypassing and dialing %s directly", addr)
+			log.Printf("SOCKS5: no dVPN circuit available — dialing directly (destination omitted)")
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
 		}

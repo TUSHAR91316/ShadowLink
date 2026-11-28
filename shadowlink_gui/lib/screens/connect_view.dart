@@ -87,8 +87,11 @@ class _Hero extends StatelessWidget {
   final VoidCallback onOpenSettings;
 
   String get _headline => switch (status) {
-        DaemonStatus.connected =>
-          settings.isEntry ? 'Connected' : 'Serving the network',
+        DaemonStatus.connected => !settings.isEntry
+            ? 'Serving the network'
+            : stats.direct
+                ? 'Connected directly'
+                : 'Connected',
         DaemonStatus.connecting => 'Joining the network…',
         DaemonStatus.error => 'Couldn’t connect',
         DaemonStatus.disconnected => 'Not connected',
@@ -100,6 +103,9 @@ class _Hero extends StatelessWidget {
       case DaemonStatus.connected:
         if (!settings.isEntry) {
           return 'Other peers can route encrypted traffic through this device.';
+        }
+        if (stats.direct) {
+          return 'Your browsing works, but it is not hidden: no other exit node is online, so this device’s traffic goes straight out from your own IP.';
         }
         if (stats.vpn ||
             (DaemonService.supportsDeviceVpn && settings.deviceVpn)) {
@@ -181,6 +187,15 @@ class _Hero extends StatelessWidget {
                 ? TextButton(
                     onPressed: onOpenSettings, child: const Text('Settings'))
                 : null,
+          ),
+        if (status == DaemonStatus.connected &&
+            settings.isEntry &&
+            stats.direct)
+          const NoticeBanner(
+            message:
+                'This device is the only exit node online, and a circuit never uses your own node as its exit. Sites see your real IP until another exit joins. ShadowLink checks every 30 seconds and switches back to circuits on its own.',
+            color: AppTheme.busy,
+            icon: Icons.visibility_outlined,
           ),
         if (circuitWarning != null)
           NoticeBanner(
