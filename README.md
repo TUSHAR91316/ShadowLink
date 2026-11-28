@@ -19,11 +19,11 @@
 
 ShadowLink is a decentralized VPN (dVPN) written in Go with a Flutter interface. Instead of routing traffic through central servers, it uses **Multi-Hop Layered Onion Routing** over a serverless **Kademlia Distributed Hash Table (DHT)**.
 
-Every connection is dynamically routed through independent community volunteer nodes, with nested end-to-end cryptographic encapsulation ensuring that **no single node ever learns both who you are and where you are going**.
+Every connection routes through volunteer nodes with nested encryption, so **no single node learns both who you are and where you are going**.
 
 ---
 
-## ✨ Key Architectural Highlights
+## Architecture
 
 ```
 ┌──────────────┐     EXTEND      ┌──────────────┐     CONNECT     ┌──────────────┐     TCP      ┌──────────────┐
@@ -32,26 +32,26 @@ Every connection is dynamically routed through independent community volunteer n
 └──────────────┘                 └──────────────┘                 └──────────────┘              └──────────────┘
 ```
 
-### 🔒 True Multi-Hop Onion Routing
-- **End-to-End Cryptographic Encapsulation**: Payloads are multi-layer encrypted. Relay nodes only peel their outer layer (`relayKey`) and forward raw inner ciphertext without ever accessing plaintext application data.
+### Multi-Hop Onion Routing
+- **Layered Encryption**: Payloads are encrypted in layers. Relay nodes only peel their outer layer (`relayKey`) and forward raw inner ciphertext without accessing plaintext application data.
 - **Perfect Forward Secrecy (PFS)**: Ephemeral X25519 Elliptic-Curve Diffie-Hellman (ECDH) key exchanges generate distinct session keys derived via **HKDF-SHA256** for every circuit.
 - **Authenticated Encryption**: Powered by **XChaCha20-Poly1305 AEAD** with 24-byte random nonces, protecting against tampering, replay, and active MITM attacks.
-- **Cryptographically Secure Shuffling**: Peer selections are randomized using `crypto/rand.Int` Fisher-Yates permutation to prevent PRNG state observation and route prediction attacks.
+- **Random Peer Selection**: Peers are shuffled using `crypto/rand.Int` Fisher-Yates permutation to prevent PRNG state observation and route prediction.
 - **Deep Packet Inspection (DPI) Resistance**: Structured 4-byte big-endian framed packet streams prevent signature matching and protocol fingerprinting.
 
-### 🌐 Serverless Peer Discovery & Caching (libp2p Kad-DHT)
-- **Zero Central Trackers**: Node discovery occurs dynamically via the Kademlia DHT. Nodes announce themselves under rendezvous namespaces (`shadowlink-relay`, `shadowlink-exit`) and find peers peer-to-peer.
-- **Thread-Safe Peer Cache**: Built-in 45-second TTL peer cache drops discovery latency from ~1000–2000ms down to **<1ms** for bursty connections (e.g. browser page loads with multiple parallel assets).
-- **Fast Eviction on Failure**: Circuit dial failures immediately invalidate dead peers from the cache via `InvalidatePeer()`, preventing stale connection retries.
-- **Autonomous Auto-Mode**: Nodes leverage `dht.ModeAuto` to dynamically determine whether to operate as a full DHT routing server or client based on public NAT reachability.
+### Peer Discovery & Caching (libp2p Kad-DHT)
+- **Zero Central Trackers**: Nodes announce themselves under rendezvous namespaces (`shadowlink-relay`, `shadowlink-exit`) and find peers over the Kademlia DHT.
+- **Thread-Safe Peer Cache**: A 45-second TTL peer cache cuts discovery latency from ~1000–2000ms down to **<1ms** for bursty connections (such as browser page loads with parallel assets).
+- **Fast Eviction on Failure**: Circuit dial failures invalidate dead peers from the cache via `InvalidatePeer()`, avoiding stale connection retries.
+- **Auto-Mode**: Nodes use `dht.ModeAuto` to act as a DHT server or client depending on public NAT reachability.
 
-### ⚡ High-Throughput & Zero-Allocation Engine
-- **In-Place AEAD Decryption**: Core packet parsing utilizes zero-allocation in-place decryption (`DecryptWithAEADInPlace`), achieving **>1.15 GB/s** decryption throughput per core.
-- **Pooled Stream Bridging**: Transparent relay and exit proxying utilizes a 32 KiB `sync.Pool` buffer pool (`copyBufferPool`), eliminating runtime allocations and GC thrashing.
-- **Strict Handshake Deadlines**: Hard 15-second timeouts protect all incoming and outbound stream handshakes and ECDH negotiations against slow-loris attacks and hanging remote nodes.
-- **Context-Aware Lifecycle**: All network dials, stream bridges, and discovery calls propagate contexts to guarantee zero Goroutine resource leaks upon disconnection.
+### Throughput & Memory Efficiency
+- **In-Place AEAD Decryption**: Packet parsing uses zero-allocation in-place decryption (`DecryptWithAEADInPlace`), achieving **>1.15 GB/s** decryption throughput per core.
+- **Pooled Stream Bridging**: Relay and exit proxying uses a 32 KiB `sync.Pool` buffer pool (`copyBufferPool`), reducing runtime allocations and GC pressure.
+- **Strict Handshake Deadlines**: 15-second timeouts protect incoming and outbound stream handshakes and ECDH negotiations against slow-loris attacks and hanging peers.
+- **Context Cancellation**: Network dials, stream bridges, and discovery calls propagate contexts so goroutines exit cleanly on disconnect.
 
-### 📱 Unified Cross-Platform Support
+### Cross-Platform Support
 - **Desktop**: Native headless daemon and Flutter desktop GUI for Windows, macOS (Intel & Apple Silicon), and Linux with bounded sliding-window telemetry.
 - **Mobile**: Native libraries (`mobile.aar` for Android and `Mobile.xcframework` for iOS) generated via `gomobile`. On Android, a device-wide VPN (`VpnService` with a userspace TCP/IP stack, the same approach as Orbot) routes every app: TCP goes over circuits, DNS is resolved through the exit, and other UDP is blocked so it cannot leak. iOS runs as a local proxy.
 
@@ -72,7 +72,7 @@ ShadowLink/
 │   ├── socks5/                # Local SOCKS5 proxy server with custom onion dialer
 │   └── sysproxy/              # OS-level proxy automation (Windows Registry & POSIX stubs)
 ├── mobile/                    # gomobile export bindings (MobileNode for Swift/Kotlin)
-├── shadowlink_gui/            # Flutter desktop & mobile UI (Cyber Aesthetic)
+├── shadowlink_gui/            # Flutter desktop and mobile UI
 ├── release/                   # Pre-compiled multi-platform release binaries
 ├── docs/                      # Technical deep-dive documentation & release history
 └── .github/workflows/         # CI/CD cross-compilation matrix (Go, Flutter, gomobile)
@@ -111,14 +111,14 @@ Starts a local SOCKS5 proxy on `127.0.0.1:1080` and configures your OS to route 
 ./shadowlink --entry --socks 1080 --sysproxy
 ```
 
-#### 🔹 Relay Node (Middleman Hop)
-Help power the decentralized network by forwarding encrypted traffic without seeing plaintext:
+#### Relay Node (Middleman Hop)
+Forward encrypted traffic without seeing plaintext:
 ```bash
 ./shadowlink --relay --port 9001
 ```
 
-#### 🔹 Exit Node (Internet Egress)
-Provide public internet egress for dVPN circuits:
+#### Exit Node (Internet Egress)
+Forward exit traffic to the internet:
 ```bash
 ./shadowlink --exit --port 9002
 ```
