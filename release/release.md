@@ -1,6 +1,6 @@
 # 📦 ShadowLink v2.0.3-alpha Release
 
-Welcome to **ShadowLink v2.0.3-alpha**! This release marks the completion of the transition from legacy Python to a high-performance Go core featuring true multi-hop Onion Routing, zero-allocation memory framing, and universal cross-platform Flutter support.
+**ShadowLink v2.0.3-alpha** completes the transition from legacy Python to a Go core with multi-hop Onion Routing, zero-allocation memory framing, and cross-platform Flutter support.
 
 > **⚖️ LEGAL DISCLAIMER:** By downloading, distributing, or running any of these binaries, you legally bind yourself to the [TERMS_AND_CONDITIONS.md](../TERMS_AND_CONDITIONS.md). The developers assume zero liability for your actions. Operating an Exit Node exposes your IP address to third-party egress traffic; you do so entirely at your own personal and legal risk.
 

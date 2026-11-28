@@ -12,12 +12,15 @@ import Mobile
         static let name        = "com.shadowlink/daemon"
         static let methodStart = "start"
         static let methodStop  = "stop"
+        static let methodStats = "stats"
         static let argPort     = "port"
         static let defaultPort: Int64 = 1080
     }
 
     // MARK: - State
     private var daemon: MobileNode?
+    /// Serial queue for engine calls: keeps start/stop ordered and off the main thread.
+    private let engineQueue = DispatchQueue(label: "com.shadowlink.engine")
 
     // MARK: - App Lifecycle
 
@@ -32,35 +35,45 @@ import Mobile
         )
 
         channel.setMethodCallHandler { [weak self] call, result in
+            guard let self = self else { return }
             switch call.method {
             case Channel.methodStart:
                 let args = call.arguments as? [String: Any]
                 let port = (args?[Channel.argPort] as? Int).map { Int64($0) } ?? Channel.defaultPort
-                do {
-                    if self?.daemon == nil {
-                        self?.daemon = try MobileStartEntryNode(port)
+                // DHT bootstrap can take 10+ seconds; never block the main thread.
+                self.engineQueue.async {
+                    var startError: Error?
+                    if self.daemon == nil {
+                        var error: NSError?
+                        let node = MobileStartEntryNode(port, &error)
+                        if let error = error {
+                            startError = error
+                        } else {
+                            self.daemon = node
+                        }
                     }
-                    result(true)
-                } catch {
-                    result(FlutterError(
-                        code: "DAEMON_ERROR",
-                        message: error.localizedDescription,
-                        details: nil
-                    ))
+                    DispatchQueue.main.async {
+                        if let startError = startError {
+                            result(FlutterError(
+                                code: "DAEMON_ERROR",
+                                message: startError.localizedDescription,
+                                details: nil
+                            ))
+                        } else {
+                            result(true)
+                        }
+                    }
                 }
 
             case Channel.methodStop:
-                do {
-                    try self?.daemon?.stop()
-                    self?.daemon = nil
-                    result(true)
-                } catch {
-                    result(FlutterError(
-                        code: "DAEMON_ERROR",
-                        message: error.localizedDescription,
-                        details: nil
-                    ))
+                self.engineQueue.async {
+                    self.daemon?.stop()
+                    self.daemon = nil
+                    DispatchQueue.main.async { result(true) }
                 }
+
+            case Channel.methodStats:
+                result(self.daemon?.statsJSON())
 
             default:
                 result(FlutterMethodNotImplemented)

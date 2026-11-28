@@ -27,8 +27,35 @@ const String kMethodStart = 'start';
 /// The MethodChannel method name to stop the Go daemon.
 const String kMethodStop = 'stop';
 
+/// The MethodChannel method name that returns the engine's live counters as JSON.
+const String kMethodStats = 'stats';
+
+/// Native → Dart notification that the engine stopped on its own (for example
+/// the user turned the VPN off in Android settings).
+const String kMethodStopped = 'stopped';
+
+/// Prefix of the machine-readable status lines the desktop daemon prints in
+/// `--gui` mode. Must match `statusPrefix` in cmd/shadowlink/main.go.
+const String kStatusLinePrefix = 'SLSTAT ';
+
+/// Environment variable that points the desktop app at a specific daemon binary.
+const String kDaemonBinaryEnvVar = 'SHADOWLINK_BIN';
+
+/// The libp2p protocol the engine speaks. Must match config.ProtocolID in Go.
+const String kProtocolId = '/shadowlink/2.0.0';
+
+/// How long a graceful desktop shutdown may take before the daemon is killed.
+const Duration kGracefulStopTimeout = Duration(seconds: 6);
+
 /// The MethodChannel argument key for the SOCKS5 port.
 const String kArgPort = 'port';
 
-/// Connection timeout before the daemon is considered failed.
-const Duration kConnectionTimeout = Duration(seconds: 30);
+/// The MethodChannel argument key that asks Android for a device-wide VPN.
+const String kArgVpn = 'vpn';
+
+/// How long a mobile start may take, including the one-time VPN consent dialog.
+const Duration kMobileStartTimeout = Duration(minutes: 2);
+
+/// How long the daemon may take to join the network before startup is treated
+/// as failed. DHT bootstrap alone can take 10-20 seconds on a slow network.
+const Duration kConnectionTimeout = Duration(seconds: 45);

@@ -1,6 +1,6 @@
 # 🎨 ShadowLink GUI (Desktop & Mobile)
 
-This is the official Flutter interface for the **ShadowLink Decentralized VPN**, featuring a modern **Deep Obsidian & Neon Cyan** cyber aesthetic.
+This is the Flutter interface for the **ShadowLink Decentralized VPN**, with a **Deep Obsidian & Neon Cyan** theme.
 
 ---
 
@@ -26,7 +26,7 @@ graph TD
 
 ## ✨ Features
 
-- **Cyber Aesthetic UI**: Custom design system utilizing deep dark surfaces, vibrant cyan accents, and smooth micro-animations.
+- **Dark Cyber Theme**: Deep dark surfaces, cyan accents, and animated connection states.
 - **Dynamic Role Management**: Switch between Client (Entry), Relay, and Exit node configurations on desktop.
 - **Live Terminal Telemetry**: Real-time log capture and stream parsing with a bounded sliding window buffer (20,000 characters) to prevent memory growth during prolonged runtime.
 - **Failsafe System Proxy**: On desktop abnormal exit, invokes `shadowlink --reset-proxy` to prevent internet disconnection.

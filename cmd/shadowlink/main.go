@@ -5,12 +5,15 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	libp2pnet "github.com/libp2p/go-libp2p/core/network"
 	"github.com/shadowlink/core/internal/config"
@@ -18,7 +21,38 @@ import (
 	"github.com/shadowlink/core/internal/network"
 	"github.com/shadowlink/core/internal/socks5"
 	"github.com/shadowlink/core/internal/sysproxy"
+	"github.com/shadowlink/core/internal/telemetry"
 )
+
+// statusPrefix starts every machine-readable status line written in --gui mode.
+// The GUI parses lines of the form "SLSTAT {json}" from stdout.
+const statusPrefix = "SLSTAT "
+
+func printBanner(guiMode bool) {
+	if guiMode {
+		return
+	}
+	useColor := os.Getenv("NO_COLOR") == ""
+	lilac, deep, mint, dim, reset := "", "", "", "", ""
+	if useColor {
+		lilac = "\x1b[38;2;180;162;255m"
+		deep = "\x1b[38;2;123;104;224m"
+		mint = "\x1b[38;2;95;217;160m"
+		dim = "\x1b[38;2;154;162;178m"
+		reset = "\x1b[0m"
+	}
+	fmt.Printf(
+		"\n"+
+			"  %s  /\\  %s   %sSHADOWLINK%s %sdVPN%s\n"+
+			"  %s /%s()%s\\ %s   %sMulti-Hop Onion-Routed Network%s\n"+
+			"  %s \\%s**%s/ %s   %sXChaCha20-Poly1305 · X25519 · Kad-DHT%s\n"+
+			"  %s  \\/  %s\n\n",
+		deep, reset, lilac, reset, mint, reset,
+		deep, lilac, deep, reset, dim, reset,
+		deep, mint, deep, reset, dim, reset,
+		deep, reset,
+	)
+}
 
 func main() {
 	// CLI flags — defaults sourced from config so they are never hardcoded here.
@@ -30,6 +64,7 @@ func main() {
 	setProxy := flag.Bool("sysproxy", false, "Automatically configure the OS system proxy (Windows, macOS, Linux GNOME)")
 	resetProxy := flag.Bool("reset-proxy", false, "Reset the OS system proxy and exit immediately")
 	acceptEULA := flag.Bool("accept-eula", false, "Accept the EULA non-interactively (for headless servers and containers)")
+	guiMode := flag.Bool("gui", false, "Report status as JSON lines on stdout and shut down when stdin closes (used by the desktop app)")
 	flag.Parse()
 
 	// Handle --reset-proxy before anything else so it exits cleanly.
@@ -47,9 +82,30 @@ func main() {
 	}
 
 	checkEULA(*acceptEULA)
+	printBanner(*guiMode)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	stats := &telemetry.Stats{}
+	started := time.Now()
+	var phase atomic.Value
+	phase.Store("starting")
+	var hostRef atomic.Pointer[discovery.DiscoveryService]
+	var boundSOCKS atomic.Int64 // actual proxy port once listening (entry only)
+
+	// In --gui mode the desktop app holds our stdin open. When the app exits or
+	// asks us to stop, stdin reaches EOF and we shut down gracefully, which also
+	// restores the system proxy. Without this, a closed GUI left an orphaned
+	// daemon behind with the OS proxy still pointing at it.
+	stdinClosed := make(chan struct{})
+	if *guiMode {
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			close(stdinClosed)
+		}()
+		go reportStatus(ctx, stats, &phase, &hostRef, &boundSOCKS, started)
+	}
 
 	log.Printf("Starting ShadowLink (entry=%v relay=%v exit=%v port=%d socks=%d)",
 		*isEntry, *isRelay, *isExit, *port, *socksPort)
@@ -60,6 +116,7 @@ func main() {
 		log.Fatalf("Failed to initialise discovery service: %v", err)
 	}
 	defer ds.Host.Close()
+	hostRef.Store(ds)
 
 	// ── Relay / Exit node setup ────────────────────────────────────────────
 	if *isRelay || *isExit {
@@ -75,6 +132,8 @@ func main() {
 		// immediately are not rejected with "protocol not supported".
 		// ctx is captured correctly here — the closure is set once, not per-call.
 		ds.Host.SetStreamHandler(config.ProtocolID, func(s libp2pnet.Stream) {
+			done := stats.TrackServed()
+			defer done()
 			network.HandleStream(ctx, s, role, ds)
 		})
 
@@ -113,11 +172,11 @@ func main() {
 	if *isEntry {
 		log.Printf("Starting SOCKS5 proxy on 127.0.0.1:%d", *socksPort)
 
-		dialer := func(dialCtx context.Context, netwk, addr string) (net.Conn, error) {
+		dialer := stats.WrapDialer(func(dialCtx context.Context, netwk, addr string) (net.Conn, error) {
 			return network.DialCircuit(dialCtx, ds, netwk, addr)
-		}
+		})
 
-		proxy, err := socks5.NewServer(*socksPort, dialer)
+		proxy, err := socks5.NewServer(*socksPort, socks5.DialerFunc(dialer))
 		if err != nil {
 			log.Fatalf("Failed to create SOCKS5 proxy: %v", err)
 		}
@@ -129,8 +188,18 @@ func main() {
 			}
 		}()
 
+		// Only point the OS at the proxy once it is actually listening; otherwise a
+		// port conflict would leave the whole system without internet access.
+		select {
+		case <-proxy.Ready():
+		case err := <-proxyErrCh:
+			log.Fatalf("Local proxy could not start on 127.0.0.1:%d: %v", *socksPort, err)
+		}
+
+		boundSOCKS.Store(int64(proxy.Port()))
+
 		if *setProxy {
-			if err := sysproxy.EnableSOCKS5("127.0.0.1", *socksPort); err != nil {
+			if err := sysproxy.EnableSOCKS5("127.0.0.1", proxy.Port()); err != nil {
 				log.Printf("Warning: failed to set system proxy: %v", err)
 			} else {
 				proxyConfigured = true
@@ -138,6 +207,8 @@ func main() {
 			}
 		}
 	}
+
+	phase.Store("ready")
 
 	// ── Block until SIGINT / SIGTERM or unexpected proxy fatal error ───────────
 	sigCh := make(chan os.Signal, 1)
@@ -148,6 +219,8 @@ func main() {
 		log.Printf("Received signal %s — shutting down gracefully...", sig)
 	case err := <-proxyErrCh:
 		log.Printf("Fatal proxy error encountered: %v — terminating...", err)
+	case <-stdinClosed:
+		log.Println("Desktop app closed the control pipe — shutting down gracefully...")
 	}
 	cancel() // Cancel all active dials and DHT operations.
 }
@@ -203,4 +276,25 @@ func checkEULA(autoAccept bool) {
 		log.Printf("Warning: could not write EULA acceptance file: %v", err)
 	}
 	fmt.Println("Terms accepted. Starting ShadowLink...")
+}
+
+// reportStatus prints one status line per second until ctx is cancelled.
+func reportStatus(ctx context.Context, stats *telemetry.Stats, phase *atomic.Value, ds *atomic.Pointer[discovery.DiscoveryService], socksPort *atomic.Int64, started time.Time) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		var snap telemetry.Snapshot
+		p, _ := phase.Load().(string)
+		if d := ds.Load(); d != nil {
+			snap = stats.NodeSnapshot(d.Host, p, int(socksPort.Load()), started)
+		} else {
+			snap = stats.NodeSnapshot(nil, p, int(socksPort.Load()), started)
+		}
+		fmt.Println(statusPrefix + telemetry.MarshalLine(snap))
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }

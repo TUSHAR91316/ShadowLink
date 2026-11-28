@@ -137,7 +137,7 @@ This document summarizes all the critical, high-priority, and medium-priority fi
 ✅ Added packet size validation  
 ✅ Added read timeouts (30s)  
 ✅ Added IP caching (5min TTL)  
-✅ Added comprehensive error logging  
+✅ Added full error logging  
 ✅ Added struct import  
 ✅ Improved handshake error handling  
 ✅ Better exception categorization  
@@ -146,7 +146,7 @@ This document summarizes all the critical, high-priority, and medium-priority fi
 ✅ Added packet size validation  
 ✅ Added read timeouts (30s)  
 ✅ Fixed uninitialized variables  
-✅ Added comprehensive error logging  
+✅ Added full error logging  
 ✅ Better handshake error handling  
 ✅ Proper exception catching for encryption/decryption  
 

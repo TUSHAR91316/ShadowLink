@@ -14,9 +14,9 @@ concurrency:
 
 env:
   FLUTTER_VERSION: '3.47.0'
-  JAVA_VERSION: '17'
+  JAVA_VERSION: '21' # android/app/build.gradle.kts targets Java 21
   # gomobile's minimum Android API level for the generated AAR.
-  ANDROID_API: '21'
+  ANDROID_API: '24'
 
 jobs:
   # ─── Same gate as every PR: nothing ships unless CI is green ──────────────
@@ -178,7 +178,7 @@ jobs:
         run: |
           gomobile init
           mkdir -p shadowlink_gui/android/app/libs
-          gomobile bind -v -target=android -androidapi "${ANDROID_API}" -o shadowlink_gui/android/app/libs/mobile.aar ./mobile
+          gomobile bind -v -target=android -androidapi "${ANDROID_API}" -ldflags=-checklinkname=0 -o shadowlink_gui/android/app/libs/mobile.aar ./mobile
 
       - uses: subosito/flutter-action@v2
         with:
@@ -222,7 +222,7 @@ jobs:
       - name: Build iOS XCFramework
         run: |
           gomobile init
-          gomobile bind -v -target=ios,iossimulator -o shadowlink_gui/ios/Mobile.xcframework ./mobile
+          gomobile bind -v -target=ios,iossimulator -ldflags=-checklinkname=0 -o shadowlink_gui/ios/Mobile.xcframework ./mobile
 
       - uses: ruby/setup-ruby@v1
         with:

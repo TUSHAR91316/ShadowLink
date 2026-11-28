@@ -2,7 +2,6 @@ package socks5
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -11,11 +10,13 @@ import (
 	socks5lib "github.com/armon/go-socks5"
 )
 
-// Server is the local SOCKS5 entry proxy that accepts browser/app connections
-// and dials out through the ShadowLink onion circuit.
+// Server is the local entry proxy that accepts browser/app connections over
+// SOCKS5 or HTTP (CONNECT and absolute-URI requests) on a single port, and dials
+// out through the ShadowLink onion circuit.
 type Server struct {
 	port      int
 	srv       *socks5lib.Server
+	dial      DialerFunc
 	addr      net.Addr
 	mu        sync.RWMutex
 	ready     chan struct{}
@@ -86,6 +87,7 @@ func NewServer(port int, dialer DialerFunc) (*Server, error) {
 	return &Server{
 		port:  port,
 		srv:   server,
+		dial:  dialer,
 		ready: make(chan struct{}),
 	}, nil
 }
@@ -127,18 +129,33 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		}
 	}()
 
-	serveErr := s.srv.Serve(listener)
-	close(stopCh)
+	// One port serves both SOCKS5 and HTTP proxy clients: the first byte of each
+	// connection picks the protocol (0x05 for SOCKS5, an uppercase letter for HTTP).
+	httpL := newChanListener(listener.Addr())
+	hs := s.serveHTTP(ctx, httpL)
 
-	// When the context is cancelled, listener.Close() causes Serve() to return
-	// a "use of closed network connection" error. This is expected and clean;
+	var serveErr error
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			serveErr = err
+			break
+		}
+		go s.dispatch(conn, httpL)
+	}
+	close(stopCh)
+	_ = httpL.Close()
+	_ = hs.Close()
+
+	// When the context is cancelled, listener.Close() makes Accept return a
+	// "use of closed network connection" error. This is expected and clean;
 	// mask it with nil so callers don't treat shutdown as a failure.
 	if ctx.Err() != nil {
 		return nil
 	}
 
 	// An unexpected listener error — surface it to the caller with context.
-	if serveErr != nil && !errors.Is(serveErr, net.ErrClosed) {
+	if serveErr != nil && !isClosedErr(serveErr) {
 		return fmt.Errorf("socks5: server error: %w", serveErr)
 	}
 	return nil

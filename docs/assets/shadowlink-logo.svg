@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="ShadowLink dVPN Logo">
+  <rect width="128" height="128" rx="28" fill="#0B0E14"/>
+  <polygon points="64,14 107.3,39 107.3,89 64,114 20.7,89 20.7,39"
+           fill="#171C26" stroke="#7B68E0" stroke-width="5" stroke-linejoin="round"/>
+  <circle cx="64" cy="64" r="31" fill="#B4A2FF" fill-opacity="0.18" stroke="#B4A2FF" stroke-width="4"/>
+  <circle cx="64" cy="64" r="18" fill="none" stroke="#B4A2FF" stroke-opacity="0.6" stroke-width="3"/>
+  <circle cx="64" cy="64" r="8.5" fill="#5FD9A0"/>
+</svg>

@@ -1,0 +1,33 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ShadowLink dVPN"
+           Manufacturer="ShadowLink"
+           Version="2.0.3.0"
+           UpgradeCode="b7a4c2d1-8e3f-4a5b-9c6d-1e2f3a4b5c6d"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Feature Id="MainFeature" Title="ShadowLink dVPN" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ShadowLink dVPN" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="ShadowLink dVPN" />
+    </StandardDirectory>
+
+    <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="c8b5d3e2-9f4a-4b6c-8d7e-2f3a4b5c6d7e">
+      <Shortcut Id="ApplicationStartMenuShortcut"
+                Name="ShadowLink dVPN"
+                Description="Decentralized Onion-Routed VPN Client"
+                Target="[INSTALLFOLDER]shadowlink_gui.exe"
+                WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="CleanUpShortCut" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\ShadowLink\dVPN" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>

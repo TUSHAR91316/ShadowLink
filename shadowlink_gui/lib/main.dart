@@ -12,7 +12,7 @@ class ShadowLinkApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'ShadowLink dVPN',
+      title: 'ShadowLink',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.darkTheme,
       home:

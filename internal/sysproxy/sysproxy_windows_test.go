@@ -22,6 +22,8 @@ func TestWindows_EnableDisableRoundTrip(t *testing.T) {
 	hasOrigEnable := err == nil
 	origServer, _, err := k.GetStringValue("ProxyServer")
 	hasOrigServer := err == nil
+	origOverride, _, err := k.GetStringValue("ProxyOverride")
+	hasOrigOverride := err == nil
 
 	defer func() {
 		// Restore original state
@@ -32,6 +34,11 @@ func TestWindows_EnableDisableRoundTrip(t *testing.T) {
 			_ = k.SetStringValue("ProxyServer", origServer)
 		} else {
 			_ = k.SetStringValue("ProxyServer", "")
+		}
+		if hasOrigOverride {
+			_ = k.SetStringValue("ProxyOverride", origOverride)
+		} else {
+			_ = k.DeleteValue("ProxyOverride")
 		}
 	}()
 
@@ -49,7 +56,7 @@ func TestWindows_EnableDisableRoundTrip(t *testing.T) {
 	}
 
 	server, _, err := k.GetStringValue("ProxyServer")
-	expectedServer := fmt.Sprintf("SOCKS=%s:%d", testHost, testPort)
+	expectedServer := fmt.Sprintf("%s:%d", testHost, testPort)
 	if err != nil || server != expectedServer {
 		t.Errorf("expected ProxyServer=%q, got %q (err: %v)", expectedServer, server, err)
 	}

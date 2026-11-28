@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/shadowlink-logo.svg" width="88" height="88" alt="ShadowLink Logo" />
+</p>
+
 # 🛡️ ShadowLink — Decentralized Onion-Routed VPN
 
 [![Version](https://img.shields.io/badge/version-2.0.3--alpha-00ffff?style=for-the-badge&logo=shield&logoColor=black)](https://github.com/TUSHAR91316/ShadowLink)
@@ -13,7 +17,7 @@
 
 ## 🌟 What is ShadowLink?
 
-ShadowLink is a next-generation **Decentralized VPN (dVPN)** engineered in Go and paired with a high-performance Flutter interface. Moving completely away from centralized server models that store logs and expose single points of failure, ShadowLink employs **Multi-Hop Layered Onion Routing** over a serverless **Kademlia Distributed Hash Table (DHT)**.
+ShadowLink is a decentralized VPN (dVPN) written in Go with a Flutter interface. Instead of routing traffic through central servers, it uses **Multi-Hop Layered Onion Routing** over a serverless **Kademlia Distributed Hash Table (DHT)**.
 
 Every connection is dynamically routed through independent community volunteer nodes, with nested end-to-end cryptographic encapsulation ensuring that **no single node ever learns both who you are and where you are going**.
 
@@ -31,7 +35,7 @@ Every connection is dynamically routed through independent community volunteer n
 ### 🔒 True Multi-Hop Onion Routing
 - **End-to-End Cryptographic Encapsulation**: Payloads are multi-layer encrypted. Relay nodes only peel their outer layer (`relayKey`) and forward raw inner ciphertext without ever accessing plaintext application data.
 - **Perfect Forward Secrecy (PFS)**: Ephemeral X25519 Elliptic-Curve Diffie-Hellman (ECDH) key exchanges generate distinct session keys derived via **HKDF-SHA256** for every circuit.
-- **Munitions-Grade Encryption**: Powered by **XChaCha20-Poly1305 AEAD** with 24-byte random nonces, providing authenticated encryption against tampering, replay, and active MITM attacks.
+- **Authenticated Encryption**: Powered by **XChaCha20-Poly1305 AEAD** with 24-byte random nonces, protecting against tampering, replay, and active MITM attacks.
 - **Cryptographically Secure Shuffling**: Peer selections are randomized using `crypto/rand.Int` Fisher-Yates permutation to prevent PRNG state observation and route prediction attacks.
 - **Deep Packet Inspection (DPI) Resistance**: Structured 4-byte big-endian framed packet streams prevent signature matching and protocol fingerprinting.
 
@@ -49,7 +53,7 @@ Every connection is dynamically routed through independent community volunteer n
 
 ### 📱 Unified Cross-Platform Support
 - **Desktop**: Native headless daemon and Flutter desktop GUI for Windows, macOS (Intel & Apple Silicon), and Linux with bounded sliding-window telemetry.
-- **Mobile**: Native static libraries (`mobile.aar` for Android and `Mobile.xcframework` for iOS) generated via `gomobile` with battery-optimized opportunistic discovery.
+- **Mobile**: Native libraries (`mobile.aar` for Android and `Mobile.xcframework` for iOS) generated via `gomobile`. On Android, a device-wide VPN (`VpnService` with a userspace TCP/IP stack, the same approach as Orbot) routes every app: TCP goes over circuits, DNS is resolved through the exit, and other UDP is blocked so it cannot leak. iOS runs as a local proxy.
 
 ---
 
@@ -135,7 +139,7 @@ If needed, restore OS network settings immediately:
 
 ## 🖥️ Running the Flutter GUI
 
-ShadowLink includes a desktop and mobile GUI styled in a custom **Deep Obsidian & Neon Cyan** palette.
+ShadowLink includes a desktop and mobile GUI. It starts the daemon for you, shows live traffic, circuits and peers, and restores the system proxy when you disconnect or close the app.
 
 ```bash
 cd shadowlink_gui
@@ -149,26 +153,40 @@ flutter run -d macos      # On macOS
 flutter run -d linux      # On Linux
 ```
 
+In a development checkout the GUI uses the newest of `shadowlink(.exe)` at the repository root (from `go build -o shadowlink.exe ./cmd/shadowlink`) and the matching binary in `release/`. Set `SHADOWLINK_BIN` to point it at any other build. Installed builds look for `shadowlink(.exe)` next to the app executable.
+
+---
+
+### Building the mobile engine
+
+The apps embed the Go engine through gomobile. `-checklinkname=0` is required: libp2p's Android network-interface helper (`wlynxg/anet`) uses a `go:linkname` that current Go linkers reject by default.
+
+```bash
+gomobile bind -target=android -androidapi 24 -ldflags=-checklinkname=0 -o shadowlink_gui/android/app/libs/mobile.aar ./mobile
+gomobile bind -target=ios,iossimulator -ldflags=-checklinkname=0 -o shadowlink_gui/ios/Mobile.xcframework ./mobile
+```
+
 ---
 
 ## 🛠️ CLI Flag Reference
 
 | Flag | Type | Default | Description |
 |---|---|---|---|
-| `--entry` | `bool` | `false` | Run as an Entry client (starts local SOCKS5 proxy) |
+| `--entry` | `bool` | `false` | Run as an Entry client (starts the local proxy: SOCKS5 and HTTP/HTTPS on one port) |
 | `--relay` | `bool` | `false` | Run as a Relay node (transits encrypted traffic) |
 | `--exit` | `bool` | `false` | Run as an Exit node (egresses traffic to the internet) |
 | `--port` | `int` | `9000` | Port for incoming P2P libp2p connections (`0` = OS-assigned) |
-| `--socks` | `int` | `1080` | Port for local SOCKS5 proxy listener |
+| `--socks` | `int` | `1080` | Port for the local proxy listener (serves SOCKS5 and HTTP proxy clients) |
 | `--sysproxy` | `bool` | `false` | Automatically configure OS system proxy (Windows, macOS, Linux GNOME) |
 | `--reset-proxy` | `bool` | `false` | Reset OS system proxy settings and exit immediately |
 | `--accept-eula` | `bool` | `false` | Accept EULA non-interactively (for headless servers and containers) |
+| `--gui` | `bool` | `false` | Print `SLSTAT {json}` status lines on stdout and shut down gracefully when stdin closes (used by the desktop app) |
 
 ---
 
 ## 🧪 Testing & Verification
 
-ShadowLink includes comprehensive unit and integration tests covering the cryptographic pipeline, framing integrity, layered onion wrapping, and DHT discovery:
+ShadowLink includes unit and integration tests covering the cryptographic pipeline, framing integrity, layered onion wrapping, and DHT discovery:
 
 ```bash
 # Run all Go unit tests with race detection

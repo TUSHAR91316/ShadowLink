@@ -149,7 +149,7 @@ Standard RFC 1928 SOCKS5 server for desktop/mobile local client entry:
 System-wide proxy automation:
 | Function | Platform | Implementation |
 |---|---|---|
-| `EnableSOCKS5(host, port)` | Windows | Sets `ProxyEnable=1` and `ProxyServer="SOCKS=host:port"` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`. |
+| `EnableSOCKS5(host, port)` | Windows | Sets `ProxyEnable=1`, `ProxyServer="host:port"` (used as an HTTP proxy for every scheme) and a loopback bypass list in `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`, then notifies WinINet so running apps reload. A `SOCKS=host:port` value is not used: WinINet and Chromium read it as SOCKS4. |
 | `Disable()` | Windows | Sets `ProxyEnable=0` to restore standard direct networking. |
 | `EnableSOCKS5(host, port)` | macOS | Configures active network services via `networksetup -setsocksfirewallproxy` and `-setsocksfirewallproxystate on`. |
 | `Disable()` | macOS | Restores network service proxy state via `networksetup -setsocksfirewallproxystate off`. |
