@@ -13,6 +13,15 @@ import (
 	"time"
 )
 
+// proxyCopyPool reuses 32 KiB buffers across HTTP proxy responses and CONNECT
+// tunnels so high-concurrency browser traffic avoids per-stream heap churn.
+var proxyCopyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 // socks5Version is the first byte of every SOCKS5 client greeting.
 const socks5Version = 0x05
 
@@ -130,7 +139,9 @@ func (p *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	bufPtr := proxyCopyPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(w, resp.Body, *bufPtr)
+	proxyCopyPool.Put(bufPtr)
 }
 
 func (p *httpProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
@@ -177,11 +188,13 @@ func (p *httpProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 	pipe(client, upstream)
 }
 
-// pipe copies data both ways and closes both ends when either side finishes.
+// pipe copies data both ways using pooled buffers and closes both ends when either side finishes.
 func pipe(a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	cp := func(dst, src net.Conn) {
-		_, _ = io.Copy(dst, src)
+		bufPtr := proxyCopyPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(dst, src, *bufPtr)
+		proxyCopyPool.Put(bufPtr)
 		done <- struct{}{}
 	}
 	go cp(a, b)

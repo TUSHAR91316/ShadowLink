@@ -43,6 +43,21 @@ const (
 	dnsMaxMessage     = 65535
 )
 
+var (
+	vpnCopyPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32*1024)
+			return &b
+		},
+	}
+	dnsBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, dnsMaxMessage)
+			return &b
+		},
+	}
+)
+
 // Engine owns the userspace network stack attached to one TUN link endpoint.
 type Engine struct {
 	stack   *stack.Stack
@@ -141,7 +156,9 @@ func (h *handler) serveDNS(c net.Conn) {
 	stop := context.AfterFunc(h.ctx, func() { _ = c.Close() })
 	defer stop()
 
-	buf := make([]byte, dnsMaxMessage)
+	bufPtr := dnsBufPool.Get().(*[]byte)
+	defer dnsBufPool.Put(bufPtr)
+	buf := *bufPtr
 	for {
 		_ = c.SetReadDeadline(time.Now().Add(dnsIdleTimeout))
 		n, err := c.Read(buf)
@@ -166,11 +183,13 @@ func endpointAddr(ip string, port uint16) string {
 	return net.JoinHostPort(ip, strconv.Itoa(int(port)))
 }
 
-// pipe copies both ways and returns once either side is finished.
+// pipe copies both ways using pooled buffers and returns once either side is finished.
 func pipe(a, b net.Conn) {
 	done := make(chan struct{}, 2)
 	cp := func(dst, src net.Conn) {
-		_, _ = io.Copy(dst, src)
+		bufPtr := vpnCopyPool.Get().(*[]byte)
+		_, _ = io.CopyBuffer(dst, src, *bufPtr)
+		vpnCopyPool.Put(bufPtr)
 		// Half-close so the peer sees EOF while the other direction drains.
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
