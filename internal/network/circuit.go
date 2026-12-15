@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"sync"
 	"time"
@@ -48,13 +47,32 @@ const handshakeTimeout = 15 * time.Second
 // to eliminate selection bias and prevent passive traffic analysis attacks against routing paths.
 func cryptoShuffle[T any](slice []T) {
 	for i := len(slice) - 1; i > 0; i-- {
-		nBig, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		j, err := randIndex(uint64(i + 1))
 		if err != nil {
 			log.Printf("cryptoShuffle: CSPRNG error during shuffle: %v", err)
 			return
 		}
-		j := int(nBig.Int64())
 		slice[i], slice[j] = slice[j], slice[i]
+	}
+}
+
+// randIndex returns an unbiased index in [0, n) from a 64-bit CSPRNG draw.
+// Rejection sampling discards the short tail that would bias the modulo, and
+// unlike big.Int-based rand.Int it performs no heap allocation.
+func randIndex(n uint64) (int, error) {
+	if n == 0 {
+		return 0, errors.New("randIndex: n must be positive")
+	}
+	limit := ^uint64(0) - (^uint64(0) % n)
+	var buf [8]byte
+	for {
+		if _, err := rand.Read(buf[:]); err != nil {
+			return 0, err
+		}
+		v := binary.LittleEndian.Uint64(buf[:])
+		if v < limit {
+			return int(v % n), nil
+		}
 	}
 }
 

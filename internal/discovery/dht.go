@@ -181,13 +181,14 @@ func (d *DiscoveryService) FindPeers(ctx context.Context, rendezvous string) ([]
 	// The shared query runs under the service context (not the first caller's), so one
 	// cancelled SOCKS5 request cannot abort or truncate the lookup for every waiter.
 	resCh := d.requestGroup.DoChan(rendezvous, func() (any, error) {
-		// Double-check cache inside singleflight in case a concurrent caller just populated it
+		// Double-check cache inside singleflight in case a concurrent caller just populated it.
+		// The cached slice is shared rather than copied here: InvalidatePeer replaces
+		// slices instead of mutating them in place, and every caller copies the result
+		// returned by the singleflight below, so this saves a redundant copy.
 		d.cacheMutex.RLock()
 		if entry, found := d.peerCache[rendezvous]; found && time.Since(entry.timestamp) < peerCacheTTL && len(entry.peers) > 0 {
-			cached := make([]peer.AddrInfo, len(entry.peers))
-			copy(cached, entry.peers)
 			d.cacheMutex.RUnlock()
-			return cached, nil
+			return entry.peers, nil
 		}
 		d.cacheMutex.RUnlock()
 

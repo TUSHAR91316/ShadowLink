@@ -1,6 +1,7 @@
 package network
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -19,6 +20,10 @@ import (
 	"github.com/shadowlink/core/internal/discovery"
 )
 
+// handshakeReadBuffer is the size of the buffer that captures control lines and
+// any payload bytes the peer pipelined behind them.
+const handshakeReadBuffer = 256
+
 // copyBufferPool recycles 32 KiB I/O buffers across all active bridge tunnels,
 // significantly reducing garbage collection overhead during high-concurrency routing.
 var copyBufferPool = sync.Pool{
@@ -27,6 +32,18 @@ var copyBufferPool = sync.Pool{
 		return &b
 	},
 }
+
+// bufferedStream wraps an inbound libp2p stream with a bufio.Reader so the
+// plaintext control lines cost one stream read per buffer instead of one per
+// byte. The reader is kept for the whole session: bytes the scanner pulls past
+// the newline (the peer's ECDH key or early payload) stay buffered and are
+// replayed to the handshake and frame readers that follow, so none are lost.
+type bufferedStream struct {
+	libp2pnet.Stream
+	r *bufio.Reader
+}
+
+func (s *bufferedStream) Read(p []byte) (int, error) { return s.r.Read(p) }
 
 // rawReadWriter combines a plain io.Reader with a plain io.Writer.
 // Used during ECDH so we write directly to the raw libp2p stream without
@@ -50,9 +67,12 @@ func HandleStream(ctx context.Context, s libp2pnet.Stream, role string, ds *disc
 	// to prevent slow-loris connection stalling.
 	_ = s.SetDeadline(time.Now().Add(handshakeTimeout))
 
-	// Read one byte at a time — bufio would pre-fetch past the newline into the
-	// raw ECDH public-key bytes, permanently corrupting the handshake.
-	firstLine, err := readLineRaw(s)
+	// Buffer the control-line reads. readLineRaw scans byte-by-byte, and a single
+	// peer-ID line would otherwise cost one stream read per byte. The buffered
+	// remainder is replayed to the ECDH/payload readers, so nothing is lost.
+	bs := &bufferedStream{Stream: s, r: bufio.NewReaderSize(s, handshakeReadBuffer)}
+
+	firstLine, err := readLineRaw(bs)
 	if err != nil {
 		log.Printf("Handler: failed to read first line from %s: %v", s.Conn().RemotePeer(), err)
 		_ = s.Reset()
@@ -68,18 +88,18 @@ func HandleStream(ctx context.Context, s libp2pnet.Stream, role string, ds *disc
 	switch firstLine {
 	case config.ExtendHeader:
 		// Relay mode: upstream entry wants us to extend the circuit to an exit peer.
-		targetPeerID, err := readLineRaw(s)
+		targetPeerID, err := readLineRaw(bs)
 		if err != nil {
 			log.Printf("Handler: failed to read target peer ID for EXTEND from %s: %v", s.Conn().RemotePeer(), err)
 			_ = s.Reset()
 			return
 		}
-		handleRelay(ctx, s, ds, targetPeerID)
+		handleRelay(ctx, bs, ds, targetPeerID)
 
 	case config.ConnectHeader:
 		// Exit mode: upstream (relay or direct entry) wants us to reach an internet host.
 		// The destination arrives encrypted after the handshake, inside handleExit.
-		handleExit(ctx, s)
+		handleExit(ctx, bs)
 
 	default:
 		log.Printf("Handler: unknown protocol header %q from %s — dropping stream", firstLine, s.Conn().RemotePeer())
@@ -331,8 +351,11 @@ func bridge(a, b net.Conn) {
 
 // readLineRaw reads one newline-terminated line from r one byte at a time.
 //
-// Using bufio is intentionally avoided: it pre-reads past the newline into
-// the raw ECDH key bytes that immediately follow, permanently losing those bytes.
+// Callers pass a bufferedStream, so the per-byte scan hits the in-memory buffer
+// instead of the network stream. Reading from a raw stream here would issue one
+// stream read per byte; buffering inside this function is not an option because
+// a bufio.Reader that is then discarded would swallow the raw ECDH key bytes
+// that immediately follow the line.
 //
 // Lines are trimmed of surrounding whitespace (handles both \n and \r\n).
 // A stack-allocated buffer (stackBuf) handles lines <= 128 bytes with 0 allocations.

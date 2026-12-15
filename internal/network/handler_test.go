@@ -1,6 +1,9 @@
 package network
 
 import (
+	"bufio"
+	"bytes"
+	"io"
 	"strings"
 	"testing"
 
@@ -38,6 +41,31 @@ func TestReadLineRaw_StopsAtNewline(t *testing.T) {
 	n, _ := r.Read(remaining)
 	if n != 3 || remaining[0] != 0x01 || remaining[1] != 0x02 || remaining[2] != 0x03 {
 		t.Errorf("bytes after newline were consumed or corrupted: %v", remaining[:n])
+	}
+}
+
+// TestBufferedStream_ReplaysBytesAfterLine verifies that buffering the control
+// line does not lose the ECDH key bytes pipelined behind the newline: they must
+// be replayed from the buffer to the handshake reader.
+func TestBufferedStream_ReplaysBytesAfterLine(t *testing.T) {
+	s1, s2 := newStreamPair(t)
+	key := []byte("0123456789abcdef0123456789abcdef")
+	go func() {
+		_, _ = s1.Write(append([]byte(config.ConnectHeader+"\n"), key...))
+	}()
+
+	bs := &bufferedStream{Stream: s2, r: bufio.NewReaderSize(s2, handshakeReadBuffer)}
+	line, err := readLineRaw(bs)
+	if err != nil || line != config.ConnectHeader {
+		t.Fatalf("readLineRaw = %q, %v; want %q", line, err, config.ConnectHeader)
+	}
+
+	got := make([]byte, len(key))
+	if _, err := io.ReadFull(bs, got); err != nil {
+		t.Fatalf("ReadFull after line: %v", err)
+	}
+	if !bytes.Equal(got, key) {
+		t.Errorf("buffered replay corrupted key bytes: got %x, want %x", got, key)
 	}
 }
 
