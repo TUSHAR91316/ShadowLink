@@ -393,8 +393,10 @@ const maxWriteChunk = config.MaxFrameSize / 2
 // Key optimizations & thread-safety:
 //   - Pre-instantiated cipher.AEAD instances eliminate allocations per packet.
 //   - Separate readMu and writeMu enable full-duplex I/O without lock contention.
-//   - Reused frameBuf, writeBuf, and scratchBuf enable zero-allocation read and write pipelines.
-//   - Stack-allocated lenBuf eliminates shared struct state and concurrent clobbering.
+//   - Reused frameBuf, writeBuf, scratchBuf and headerBuf enable zero-allocation
+//     read and write pipelines. headerBuf is a struct field (rather than a local
+//     stack array) because a local array passed through io.ReadFull's interface
+//     call escapes to the heap, costing one allocation per frame.
 type libP2PConn struct {
 	net.Conn
 	Keys       [][]byte
@@ -402,7 +404,8 @@ type libP2PConn struct {
 	onceInit   sync.Once
 	readMu     sync.Mutex
 	readBuf    []byte
-	frameBuf   []byte // reused across reads to eliminate per-frame heap allocations
+	frameBuf   []byte  // reused across reads to eliminate per-frame heap allocations
+	headerBuf  [4]byte // reused frame-length header buffer (guarded by readMu)
 	writeMu    sync.Mutex
 	writeBuf   []byte // reused across writes to eliminate per-frame heap allocations
 	scratchBuf []byte // reused across multi-layer writes for zero-allocation ping-pong
@@ -455,12 +458,14 @@ func (c *libP2PConn) Read(b []byte) (int, error) {
 		return n, nil
 	}
 
-	// Read the 4-byte big-endian frame length using a stack-allocated buffer.
-	var lenBuf [4]byte
-	if _, err := io.ReadFull(c.Conn, lenBuf[:]); err != nil {
+	// Read the 4-byte big-endian frame length into the reusable headerBuf field.
+	// A local stack array would escape to the heap through io.ReadFull's interface
+	// call, costing one allocation per frame; the field is safe because readMu is
+	// held for the whole Read.
+	if _, err := io.ReadFull(c.Conn, c.headerBuf[:]); err != nil {
 		return 0, err
 	}
-	frameLen := binary.BigEndian.Uint32(lenBuf[:])
+	frameLen := binary.BigEndian.Uint32(c.headerBuf[:])
 
 	// Enforce frame size bounds (minimum one layer: 24-byte nonce + 16-byte Poly1305 AEAD tag).
 	if frameLen < frameOverhead || frameLen > config.MaxFrameSize {

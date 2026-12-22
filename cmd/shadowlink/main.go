@@ -152,6 +152,26 @@ func main() {
 					log.Printf("Warning: failed to announce exit role (will retry): %v", err)
 				}
 			}()
+
+			// Probe the Tor egress path in the background so the operator sees
+			// immediately whether circuits through this node can reach the
+			// internet, instead of every connection failing silently.
+			go func() {
+				addr, err := network.ProbeTorEgress(ctx)
+				if ctx.Err() != nil {
+					return // shutting down
+				}
+				switch {
+				case err != nil:
+					log.Printf("Exit: WARNING: Tor SOCKS5 proxy at %s is unreachable: %v", addr, err)
+					log.Printf("Exit: circuits through this node will fail until Tor is running")
+					log.Printf("Exit: start Tor, or set SHADOWLINK_TOR_SOCKS=direct to egress without Tor")
+				case addr == "":
+					log.Printf("Exit: Tor egress disabled — traffic leaves this node directly (sites see this node's IP)")
+				default:
+					log.Printf("Exit: Tor egress proxy reachable at %s", addr)
+				}
+			}()
 		}
 
 		log.Printf("ShadowLink node ready (role=%s)", role)

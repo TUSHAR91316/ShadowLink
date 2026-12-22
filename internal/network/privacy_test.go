@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/proxy"
+
 	"github.com/shadowlink/core/internal/config"
 	"github.com/shadowlink/core/internal/crypto"
 )
@@ -94,7 +96,12 @@ func TestOpenExitSession_RelayNeverSeesTarget(t *testing.T) {
 func TestHandleExit_EndToEnd(t *testing.T) {
 	// Loopback targets are refused in production; allow them for this test only.
 	exitControl = nil
-	t.Cleanup(func() { exitControl = exitDialControl })
+	// Use a direct dialer for the test (bypass Tor)
+	setTorDialerForTest(proxy.Direct)
+	t.Cleanup(func() {
+		exitControl = exitDialControl
+		setTorDialerForTest(nil) // restore the default Tor/direct egress dialer
+	})
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

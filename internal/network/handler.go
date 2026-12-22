@@ -8,10 +8,13 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/proxy"
 
 	libp2pnet "github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -31,6 +34,142 @@ var copyBufferPool = sync.Pool{
 		b := make([]byte, 32*1024)
 		return &b
 	},
+}
+
+// ─── Tor egress ──────────────────────────────────────────────────────────────
+//
+// Exit nodes route every egress connection through a local Tor SOCKS5 proxy so
+// traffic leaves the Tor network instead of the operator's own IP. The dialer
+// is built lazily on the first egress dial: entry-only nodes, relays, and
+// mobile builds never construct it, and an unreachable Tor surfaces as a clear
+// error at dial time rather than a misleading startup message.
+//
+// Set SHADOWLINK_TOR_SOCKS to override the proxy address, or to "off"/"direct"
+// to egress without Tor (testing only — this exposes the operator's IP).
+
+// torEgressEnvVar overrides the Tor SOCKS5 proxy address.
+const torEgressEnvVar = "SHADOWLINK_TOR_SOCKS"
+
+// defaultTorAddr is the SOCKS5 address of a standard local Tor daemon.
+const defaultTorAddr = "127.0.0.1:9050"
+
+// egressDialTimeout bounds the outbound dial from the exit to its target. It
+// is longer than the handshake timeout because a cold Tor circuit (new guard +
+// middle + exit relay selection) can take well over 15 seconds to build, while
+// direct dials complete far below it.
+const egressDialTimeout = 30 * time.Second
+
+var (
+	torOnce       sync.Once
+	torEgressConn *connDialer
+
+	// torDialerOverride, when non-nil, replaces the lazily built egress dialer.
+	// Only tests set this.
+	torDialerOverride proxy.Dialer
+)
+
+// torEgressAddress returns the configured Tor SOCKS5 address, or "" when Tor
+// egress is disabled via SHADOWLINK_TOR_SOCKS=off|direct.
+func torEgressAddress() string {
+	if v := strings.TrimSpace(os.Getenv(torEgressEnvVar)); v != "" {
+		if strings.EqualFold(v, "off") || strings.EqualFold(v, "direct") {
+			return ""
+		}
+		return v
+	}
+	return defaultTorAddr
+}
+
+// egressConnDialer returns the context-aware dialer used for all exit-node
+// egress connections, building the Tor SOCKS5 client on first use.
+func egressConnDialer() *connDialer {
+	if torDialerOverride != nil {
+		return &connDialer{dialer: torDialerOverride}
+	}
+	torOnce.Do(func() {
+		addr := torEgressAddress()
+		if addr == "" {
+			log.Printf("Exit: Tor egress disabled via %s — dialing targets directly (exposes this node's IP)", torEgressEnvVar)
+			torEgressConn = &connDialer{dialer: directEgressDialer{}}
+			return
+		}
+		d, err := proxy.SOCKS5("tcp", addr, nil, proxy.Direct)
+		if err != nil {
+			log.Printf("Exit: invalid Tor SOCKS5 address %q: %v — using direct egress", addr, err)
+			torEgressConn = &connDialer{dialer: directEgressDialer{}}
+			return
+		}
+		torEgressConn = &connDialer{dialer: d}
+		log.Printf("Exit: egress routed through Tor SOCKS5 proxy at %s", addr)
+	})
+	return torEgressConn
+}
+
+// directEgressDialer dials targets straight from this machine while enforcing
+// the exit guard (loopback/private/link-local refusal). Used when Tor egress
+// is disabled; the guard reads exitControl at dial time so tests can relax it.
+type directEgressDialer struct{}
+
+func (directEgressDialer) Dial(network, addr string) (net.Conn, error) {
+	d := net.Dialer{Control: exitControl}
+	return d.Dial(network, addr)
+}
+
+// setTorDialerForTest replaces the egress dialer for tests (pass nil to restore
+// the default Tor/direct behaviour).
+func setTorDialerForTest(d proxy.Dialer) {
+	torDialerOverride = d
+}
+
+// ProbeTorEgress performs a lightweight TCP connect to the configured Tor
+// SOCKS5 proxy so an exit node can report its egress path at startup. It does
+// not perform a SOCKS handshake. When Tor egress is disabled it returns
+// ("", nil): there is nothing to reach.
+func ProbeTorEgress(ctx context.Context) (addr string, err error) {
+	addr = torEgressAddress()
+	if addr == "" {
+		return "", nil
+	}
+	d := net.Dialer{Timeout: 3 * time.Second}
+	c, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return addr, err
+	}
+	_ = c.Close()
+	return addr, nil
+}
+
+// connDialer adapts a proxy.Dialer (which has no context support) to
+// context-aware dialing.
+type connDialer struct {
+	dialer proxy.Dialer
+}
+
+// DialContext dials through the underlying proxy dialer, honouring ctx.
+// If ctx expires while the dial is still in flight the connection is reaped
+// in the background once it lands, so timed-out egress cannot leak sockets
+// or goroutines.
+func (c *connDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan dialResult, 1)
+	go func() {
+		conn, err := c.dialer.Dial(network, addr)
+		ch <- dialResult{conn, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.conn, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-ch; r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
 }
 
 // bufferedStream wraps an inbound libp2p stream with a bufio.Reader so the
@@ -233,14 +372,15 @@ func handleExit(ctx context.Context, s libp2pnet.Stream) {
 	bridge(wrapper, outConn)
 }
 
-// dialEgress opens the exit's internet-side TCP connection to targetAddr.
-// Control refuses loopback/private/link-local targets so peers cannot use this
-// exit to reach the operator's own machine or LAN (SSRF).
+// dialEgress opens the exit's internet-side TCP connection to targetAddr,
+// routed through the Tor SOCKS5 proxy by default. In Tor mode the guard against
+// loopback/private targets is Tor's own exit policy (Tor never exits to
+// reserved ranges); when Tor egress is disabled, directEgressDialer enforces
+// the same guard locally via exitControl.
 func dialEgress(ctx context.Context, targetAddr string) (net.Conn, error) {
-	d := net.Dialer{Control: exitControl}
-	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	dialCtx, cancel := context.WithTimeout(ctx, egressDialTimeout)
 	defer cancel()
-	return d.DialContext(dialCtx, "tcp", targetAddr)
+	return egressConnDialer().DialContext(dialCtx, "tcp", targetAddr)
 }
 
 // redactTarget strips the destination from dial errors before they are logged.

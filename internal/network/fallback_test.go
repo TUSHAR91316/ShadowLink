@@ -104,6 +104,12 @@ func TestFallback_ReturnsToCircuitsWhenExitAppears(t *testing.T) {
 }
 
 func TestDialDirectEgress_RefusesLANAndHidesTarget(t *testing.T) {
+	// Force direct egress (as SHADOWLINK_TOR_SOCKS=direct would) so this test
+	// exercises the exit guard deterministically instead of depending on
+	// whether a Tor daemon happens to be reachable.
+	setTorDialerForTest(directEgressDialer{})
+	t.Cleanup(func() { setTorDialerForTest(nil) })
+
 	_, err := dialDirectEgress(context.Background(), "192.168.1.10:80")
 	if err == nil {
 		t.Fatal("dialled a private address directly")

@@ -85,7 +85,11 @@ func (f *LocalExitFallback) setDirect(v bool) {
 	f.lastProbe = time.Now()
 	f.mu.Unlock()
 	if v {
-		log.Printf("No other exit node is online — this device's own traffic now leaves directly from this exit, so sites see your IP. Looking for other exits every %s.", f.recheck)
+		if torEgressAddress() != "" {
+			log.Printf("No other exit node is online — this device's own traffic now leaves from this node through Tor egress. Looking for other exits every %s.", f.recheck)
+		} else {
+			log.Printf("No other exit node is online — this device's own traffic now leaves directly from this exit, so sites see your IP. Looking for other exits every %s.", f.recheck)
+		}
 	} else {
 		log.Printf("Found another exit node — routing this device's traffic through circuits again")
 	}

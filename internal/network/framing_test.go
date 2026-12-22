@@ -507,3 +507,80 @@ func TestFraming_NoKeysReadFails(t *testing.T) {
 		t.Error("Write without session keys must fail")
 	}
 }
+
+// TestFraming_SteadyStateZeroAllocs guards the zero-allocation framing claim:
+// once the internal buffers have grown, the per-frame Read and Write hot paths
+// must not touch the heap. A regression here shows up as GC pressure on busy
+// relay and exit nodes (e.g. a stack buffer escaping through an interface call).
+//
+// Each phase uses its own conn pair: net.Pipe is synchronous, so a background
+// feeder/drain goroutine is required, and an in-flight Write on one pair must
+// never interleave with measurements on another.
+func TestFraming_SteadyStateZeroAllocs(t *testing.T) {
+	payload := make([]byte, 4096)
+	readBuf := make([]byte, 4096)
+
+	// ── Read path: decrypt + deframe must not allocate. ──
+	func() {
+		writer, reader := makeLibP2PConnPair(t)
+		stop := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := writer.Write(payload); err != nil {
+					return
+				}
+			}
+		}()
+
+		readFrame := func() {
+			if _, err := io.ReadFull(reader, readBuf); err != nil {
+				t.Fatalf("read: %v", err)
+			}
+		}
+		readFrame() // warm up: first frames grow frameBuf
+		readFrame()
+
+		if n := testing.AllocsPerRun(200, readFrame); n != 0 {
+			t.Errorf("Read hot path: %.1f allocs/op, want 0", n)
+		}
+		// close(stop): the feeder may still be blocked in Write until the
+		// test cleanup closes the pipe; it shares no state with other phases.
+		close(stop)
+	}()
+
+	// ── Write path: encrypt + frame must not allocate. ──
+	func() {
+		writer, reader := makeLibP2PConnPair(t)
+		stop := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := io.ReadFull(reader, readBuf); err != nil {
+					return
+				}
+			}
+		}()
+
+		writeFrame := func() {
+			if _, err := writer.Write(payload); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		}
+		writeFrame() // warm up: first frames grow writeBuf
+		writeFrame()
+
+		if n := testing.AllocsPerRun(200, writeFrame); n != 0 {
+			t.Errorf("Write hot path: %.1f allocs/op, want 0", n)
+		}
+		close(stop)
+	}()
+}
