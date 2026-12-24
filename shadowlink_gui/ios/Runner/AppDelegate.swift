@@ -18,7 +18,9 @@ import Mobile
     }
 
     // MARK: - State
-    private var daemon: MobileNode?
+    // gomobile prefixes exported symbols with the Go package name ("mobile" ->
+    // "Mobile"), so Go's MobileNode is exposed to Swift as MobileMobileNode.
+    private var daemon: MobileMobileNode?
     /// Serial queue for engine calls: keeps start/stop ordered and off the main thread.
     private let engineQueue = DispatchQueue(label: "com.shadowlink.engine")
 
