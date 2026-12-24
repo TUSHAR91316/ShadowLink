@@ -4,15 +4,20 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math/rand/v2"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
+	"github.com/libp2p/go-libp2p/core/event"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	routing2 "github.com/libp2p/go-libp2p/core/routing"
 	"github.com/libp2p/go-libp2p/p2p/discovery/routing"
+	"github.com/libp2p/go-libp2p/p2p/host/autorelay"
 	"github.com/multiformats/go-multiaddr"
 	"golang.org/x/sync/singleflight"
 
@@ -22,6 +27,172 @@ import (
 // peerCacheTTL is the duration for which discovered DHT peers are cached.
 // Caching eliminates expensive DHT round-trips for consecutive SOCKS5 connections.
 const peerCacheTTL = 45 * time.Second
+
+// ─── NAT traversal (AutoRelay / hole punching) ───────────────────────────────
+
+const (
+	// relayCandidateLimit caps how many relay candidates are offered to
+	// AutoRelay per request. AutoRelay only keeps two relays; a few extra cover
+	// peers that do not speak circuit v2 or refuse reservations without
+	// connecting to a large slice of the routing table.
+	relayCandidateLimit = 8
+
+	// relayCandidateCooldown is how long a peer offered as a relay candidate is
+	// skipped before it may be suggested again. AutoRelay applies its own
+	// one-hour backoff to peers that refuse reservations; this shorter window
+	// just rotates through the routing table across consecutive requests.
+	relayCandidateCooldown = 10 * time.Minute
+
+	// relayRefreshCooldown rate-limits background routing-table refreshes when
+	// the table cannot supply candidates.
+	relayRefreshCooldown = 2 * time.Minute
+)
+
+// DiscoveryOption configures optional discovery behaviour on NewDiscoveryService.
+type DiscoveryOption func(*discoveryOptions)
+
+type discoveryOptions struct {
+	autoRelay    bool
+	relayService bool
+}
+
+// WithAutoRelay enables libp2p AutoRelay backed by circuit-v2 relays discovered
+// through the DHT routing table. A node behind NAT obtains /p2p-circuit
+// addresses and re-announces them in its DHT rendezvous records, so remote
+// peers can reach it without port forwarding. Intended for relay and exit
+// nodes, which must accept inbound streams.
+func WithAutoRelay() DiscoveryOption {
+	return func(o *discoveryOptions) { o.autoRelay = true }
+}
+
+// WithRelayService runs libp2p's circuit-v2 relay service when the host detects
+// that it is publicly reachable, letting this node serve as a NAT-traversal
+// relay for other peers. Intended for relay nodes.
+func WithRelayService() DiscoveryOption {
+	return func(o *discoveryOptions) { o.relayService = true }
+}
+
+// relayPeerSource supplies AutoRelay with relay candidates from the Kad-DHT
+// routing table. Public IPFS/Kubo nodes that populate the DHT commonly run the
+// circuit-v2 relay service and grant reservations, which gives a NAT'd node a
+// publicly reachable /p2p-circuit address without dedicated relay
+// infrastructure.
+type relayPeerSource struct {
+	mu          sync.Mutex
+	host        host.Host
+	dht         *dht.IpfsDHT
+	bootstrap   map[peer.ID]struct{}
+	tried       map[peer.ID]time.Time
+	lastRefresh time.Time
+}
+
+func newRelayPeerSource(bootstrapPeers []string) *relayPeerSource {
+	s := &relayPeerSource{
+		bootstrap: make(map[peer.ID]struct{}, len(bootstrapPeers)),
+		tried:     make(map[peer.ID]time.Time),
+	}
+	for _, raw := range bootstrapPeers {
+		addr, err := multiaddr.NewMultiaddr(raw)
+		if err != nil {
+			continue
+		}
+		pi, err := peer.AddrInfoFromP2pAddr(addr)
+		if err != nil {
+			continue
+		}
+		// The public bootstrap nodes advertise circuit v2 but refuse relay
+		// reservations, so never offer them as relay candidates.
+		s.bootstrap[pi.ID] = struct{}{}
+	}
+	return s
+}
+
+// bind attaches the host and DHT once libp2p.New has constructed them. It is
+// called from the Routing callback, before AutoRelay's background worker can
+// invoke the peer source.
+func (s *relayPeerSource) bind(h host.Host, d *dht.IpfsDHT) {
+	s.mu.Lock()
+	s.host = h
+	s.dht = d
+	s.mu.Unlock()
+}
+
+// peerSource implements autorelay.PeerSource.
+func (s *relayPeerSource) peerSource(ctx context.Context, num int) <-chan peer.AddrInfo {
+	out := make(chan peer.AddrInfo, relayCandidateLimit)
+	go func() {
+		defer close(out)
+		if num <= 0 {
+			return
+		}
+		if num > relayCandidateLimit {
+			num = relayCandidateLimit
+		}
+		for _, ai := range s.candidates(time.Now(), num) {
+			select {
+			case out <- ai:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// candidates picks up to limit untried, non-bootstrap routing-table peers.
+func (s *relayPeerSource) candidates(now time.Time, limit int) []peer.AddrInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.host == nil || s.dht == nil {
+		return nil
+	}
+	rt := s.dht.RoutingTable()
+	if rt == nil {
+		return nil
+	}
+
+	ids := rt.ListPeers()
+	rand.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
+
+	for id, at := range s.tried {
+		if now.Sub(at) >= relayCandidateCooldown {
+			delete(s.tried, id)
+		}
+	}
+
+	self := s.host.ID()
+	ps := s.host.Peerstore()
+	out := make([]peer.AddrInfo, 0, limit)
+	for _, id := range ids {
+		if len(out) >= limit {
+			break
+		}
+		if id == self {
+			continue
+		}
+		if _, isBootstrap := s.bootstrap[id]; isBootstrap {
+			continue
+		}
+		if _, tried := s.tried[id]; tried {
+			continue
+		}
+		addrs := ps.Addrs(id)
+		if len(addrs) == 0 {
+			continue
+		}
+		s.tried[id] = now
+		out = append(out, peer.AddrInfo{ID: id, Addrs: addrs})
+	}
+
+	if len(out) == 0 && now.Sub(s.lastRefresh) >= relayRefreshCooldown {
+		// The routing table cannot supply fresh candidates (empty or all
+		// recently tried). Refresh it asynchronously so a later request sees
+		// newly discovered peers.
+		s.lastRefresh = now
+		go func(d *dht.IpfsDHT) { <-d.RefreshRoutingTable() }(s.dht)
+	}
+	return out
+}
 
 type peerCacheEntry struct {
 	peers     []peer.AddrInfo
@@ -36,6 +207,7 @@ type DiscoveryService struct {
 	peerCache    map[string]peerCacheEntry
 	cacheMutex   sync.RWMutex
 	requestGroup singleflight.Group
+	advertiseMu  sync.Mutex // serialises DHT provides for this node
 }
 
 // NewDiscoveryService initialises a new libp2p host, bootstraps the Kad DHT,
@@ -43,21 +215,60 @@ type DiscoveryService struct {
 //
 // Pass listenPort=0 to let the OS assign a free port (recommended for mobile).
 // Pass bootstrapPeers=nil to skip bootstrap (useful for unit tests).
-func NewDiscoveryService(ctx context.Context, listenPort int, bootstrapPeers []string) (*DiscoveryService, error) {
+// Options enable NAT traversal for nodes that accept inbound connections
+// (WithAutoRelay, WithRelayService).
+func NewDiscoveryService(ctx context.Context, listenPort int, bootstrapPeers []string, opts ...DiscoveryOption) (*DiscoveryService, error) {
+	var cfg discoveryOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
 	listenAddr := fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", listenPort)
 
 	var idht *dht.IpfsDHT
+	relaySource := newRelayPeerSource(bootstrapPeers)
 
-	h, err := libp2p.New(
+	hostOpts := []libp2p.Option{
 		libp2p.ListenAddrStrings(listenAddr),
+		// Hole punching upgrades relayed connections to direct ones, cutting
+		// latency and relay load. Both sides of a connection take part, so
+		// every node enables it.
+		libp2p.EnableHolePunching(),
 		libp2p.Routing(func(h host.Host) (routing2.PeerRouting, error) {
 			var err error
 			// ModeAuto dynamically adjusts between DHT client and full routing server,
 			// saving significant CPU and battery on client devices behind NAT.
 			idht, err = dht.New(ctx, h, dht.Mode(dht.ModeAuto))
+			relaySource.bind(h, idht)
 			return idht, err
 		}),
-	)
+	}
+
+	if cfg.autoRelay || cfg.relayService {
+		// Try to open a port on the router automatically (UPnP / NAT-PMP).
+		// No manual port forwarding: when this succeeds the node becomes
+		// directly reachable and AutoRelay is no longer needed; when it fails
+		// the relay reservation path below takes over.
+		hostOpts = append(hostOpts, libp2p.NATPortMap())
+		log.Printf("Automatic port mapping enabled (UPnP / NAT-PMP)")
+	}
+	if cfg.autoRelay {
+		hostOpts = append(hostOpts, libp2p.EnableAutoRelayWithPeerSource(
+			relaySource.peerSource,
+			autorelay.WithNumRelays(2),
+			autorelay.WithMinCandidates(2),
+			autorelay.WithMaxCandidates(relayCandidateLimit),
+		))
+		log.Printf("AutoRelay enabled: obtaining /p2p-circuit addresses through DHT-discovered relays")
+	}
+	if cfg.relayService {
+		hostOpts = append(hostOpts, libp2p.EnableRelayService())
+		log.Printf("Circuit relay service enabled (active when publicly reachable)")
+	}
+
+	h, err := libp2p.New(hostOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create libp2p host: %w", err)
 	}
@@ -125,16 +336,27 @@ func connectToBootstrapPeers(ctx context.Context, h host.Host, bootstrapPeers []
 // DHT provider records expire, so after the first attempt Announce keeps
 // re-advertising in the background until ctx is cancelled: shortly before each
 // record's TTL lapses, or every config.AnnounceRetryInterval after a failure
-// (e.g. an empty routing table right after startup). The returned error is
-// that of the first attempt only.
+// (e.g. an empty routing table right after startup). A NAT'd node also
+// re-advertises as soon as its advertised addresses change — when AutoRelay
+// supplies /p2p-circuit addresses or a public address appears through
+// automatic port mapping — so its provider record carries a dialable address
+// instead of only local ones. The returned error is that of the first attempt
+// only.
 func (d *DiscoveryService) Announce(ctx context.Context, rendezvous string) error {
 	routingDiscovery := routing.NewRoutingDiscovery(d.DHT)
+	advertisedKey := addrSetKey(d.Host.Addrs())
 	ttl, err := d.advertise(ctx, routingDiscovery, rendezvous)
 	go d.readvertiseLoop(ctx, routingDiscovery, rendezvous, ttl, err)
+	go d.readvertiseOnAddrChange(ctx, routingDiscovery, rendezvous, advertisedKey)
 	return err
 }
 
 func (d *DiscoveryService) advertise(ctx context.Context, rd *routing.RoutingDiscovery, rendezvous string) (time.Duration, error) {
+	// Serialise provides: the periodic loop and the address-change watcher may
+	// fire close together, and a provider update should not race another one.
+	d.advertiseMu.Lock()
+	defer d.advertiseMu.Unlock()
+
 	ttl, err := rd.Advertise(ctx, rendezvous)
 	if err != nil {
 		log.Printf("Warning: Failed to advertise on DHT for %q: %v", rendezvous, err)
@@ -142,6 +364,63 @@ func (d *DiscoveryService) advertise(ctx context.Context, rd *routing.RoutingDis
 	}
 	log.Printf("Announcing presence on DHT rendezvous: %q", rendezvous)
 	return ttl, nil
+}
+
+// readvertiseOnAddrChange re-publishes the rendezvous record whenever the
+// host's advertised addresses change. This covers the NAT-traversal events that
+// happen after the initial provide: AutoRelay adding /p2p-circuit addresses
+// once relay reservations succeed, and a direct public address appearing via
+// automatic port mapping or AutoNAT. Without it, a NAT'd node's provider record
+// would stay stuck on private addresses that remote entries cannot dial.
+func (d *DiscoveryService) readvertiseOnAddrChange(ctx context.Context, rd *routing.RoutingDiscovery, rendezvous, advertisedKey string) {
+	sub, err := d.Host.EventBus().Subscribe(new(event.EvtLocalAddressesUpdated))
+	if err != nil {
+		log.Printf("Warning: failed to watch address changes for %q: %v", rendezvous, err)
+		return
+	}
+	defer sub.Close()
+
+	lastKey := advertisedKey
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg, ok := <-sub.Out():
+			if !ok {
+				return
+			}
+			if _, ok := msg.(event.EvtLocalAddressesUpdated); !ok {
+				continue
+			}
+			// The address manager updates host.Addrs() before emitting this
+			// event, so reading it here sees the new address set.
+			key := addrSetKey(d.Host.Addrs())
+			if key == "" || key == lastKey {
+				continue
+			}
+			ttl, err := d.advertise(ctx, rd, rendezvous)
+			if err != nil {
+				// Leave lastKey unchanged so a later address change retries.
+				continue
+			}
+			lastKey = key
+			log.Printf("Re-announced %q after address change (%d address(es), ttl %s)", rendezvous, strings.Count(key, "\n")+1, ttl.Round(time.Second))
+		}
+	}
+}
+
+// addrSetKey returns an order-independent key for addrs, used to detect changes
+// in the host's advertised address set.
+func addrSetKey(addrs []multiaddr.Multiaddr) string {
+	if len(addrs) == 0 {
+		return ""
+	}
+	keys := make([]string, len(addrs))
+	for i, a := range addrs {
+		keys[i] = a.String()
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, "\n")
 }
 
 func (d *DiscoveryService) readvertiseLoop(ctx context.Context, rd *routing.RoutingDiscovery, rendezvous string, ttl time.Duration, lastErr error) {

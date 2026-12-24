@@ -59,7 +59,7 @@ func cryptoShuffle[T any](slice []T) {
 // randIndex returns an unbiased index in [0, n) from a 64-bit CSPRNG draw.
 // Rejection sampling discards the short tail that would bias the modulo, and
 // unlike big.Int-based rand.Int it performs no heap allocation.
-func randIndex(n uint64) (int, error) {
+func randIndex(n uint64) (uint64, error) {
 	if n == 0 {
 		return 0, errors.New("randIndex: n must be positive")
 	}
@@ -71,7 +71,7 @@ func randIndex(n uint64) (int, error) {
 		}
 		v := binary.LittleEndian.Uint64(buf[:])
 		if v < limit {
-			return int(v % n), nil
+			return v % n, nil
 		}
 	}
 }
@@ -115,7 +115,11 @@ func DialCircuit(ctx context.Context, ds *discovery.DiscoveryService, targetNetw
 	}()
 	go func() {
 		defer wg.Done()
-		relays, _ = ds.FindPeers(ctx, config.RendezvousRelay)
+		// Give relay-role discovery a short window; if none answer, fall through
+		// to the direct Entry→Exit circuit instead of stalling the whole dial.
+		relayCtx, cancel := context.WithTimeout(ctx, config.RelayLookupTimeout)
+		defer cancel()
+		relays, _ = ds.FindPeers(relayCtx, config.RendezvousRelay)
 	}()
 	wg.Wait()
 
@@ -369,13 +373,16 @@ func readTargetRecord(r io.Reader) (string, error) {
 
 // streamAdapter makes a libp2p network.Stream satisfy net.Conn by adding
 // stub LocalAddr/RemoteAddr methods. libp2p streams expose full I/O but
-// intentionally omit these TCP-centric fields.
+// intentionally omit these TCP-centric fields. The stub addresses use the
+// non-nil unspecified IP: SOCKS5 servers encode the outgoing connection's local
+// address into the success reply and fail (closing the client connection) when
+// the IP is nil.
 type streamAdapter struct {
 	libp2pnet.Stream
 }
 
-func (s streamAdapter) LocalAddr() net.Addr  { return &net.TCPAddr{} }
-func (s streamAdapter) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+func (s streamAdapter) LocalAddr() net.Addr  { return &net.TCPAddr{IP: net.IPv4zero} }
+func (s streamAdapter) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4zero} }
 
 // ─── libP2PConn ──────────────────────────────────────────────────────────────
 

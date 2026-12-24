@@ -44,6 +44,8 @@ Every connection routes through volunteer nodes with nested encryption, so **no 
 - **Thread-Safe Peer Cache**: A 45-second TTL peer cache cuts discovery latency from ~1000–2000ms down to **<1ms** for bursty connections (such as browser page loads with parallel assets).
 - **Fast Eviction on Failure**: Circuit dial failures invalidate dead peers from the cache via `InvalidatePeer()`, avoiding stale connection retries.
 - **Auto-Mode**: Nodes use `dht.ModeAuto` to act as a DHT server or client depending on public NAT reachability.
+- **NAT Traversal Without Port Forwarding**: Exit and relay nodes use `AutoRelay` to reserve circuit-v2 slots on public relays discovered through the DHT and advertise `/p2p-circuit` addresses in their provider records. UPnP/NAT-PMP port mapping is attempted automatically, and hole punching (DCUtR) upgrades relayed connections to direct paths on both ends.
+- **Tor Egress for Exit Nodes**: Exit nodes default to egressing through a local Tor SOCKS5 proxy (`127.0.0.1:9050`); set `SHADOWLINK_TOR_SOCKS` to change the proxy or `off`/`direct` to disable Tor and egress directly (with a private-address SSRF guard).
 
 ### Throughput & Memory Efficiency
 - **In-Place AEAD Decryption**: Packet parsing uses zero-allocation in-place decryption (`DecryptWithAEADInPlace`), achieving **>1.15 GB/s** decryption throughput per core.

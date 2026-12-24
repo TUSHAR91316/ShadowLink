@@ -2,6 +2,26 @@
 
 ---
 
+## 🚀 Release v2.0.3-beta.1 — Tor Exit Egress & Seamless NAT Traversal
+
+**Release Date:** December 2026  
+**Status:** Beta Pre-Release (Current)
+
+### Added
+- **Tor Egress for Exit Nodes**: Exit operators egress through a local Tor SOCKS5 proxy (`127.0.0.1:9050`) by default, with startup reachability checks. `SHADOWLINK_TOR_SOCKS` overrides the proxy address or disables Tor with `off`/`direct` (direct mode enforces an SSRF guard for private targets).
+- **NAT Traversal Without Port Forwarding**: Exit and relay nodes use libp2p `AutoRelay` with a Kad-DHT routing-table peer source, advertising `/p2p-circuit` addresses through DHT provider records that are re-published on address changes. Automatic UPnP/NAT-PMP mapping and DCUtR hole punching (all nodes) upgrade relayed connections to direct paths.
+- **Circuit-v2 Relay Service**: Relay-role nodes run the libp2p circuit-v2 relay service alongside their forwarding role.
+
+### Changed
+- **Performance**: Buffered control-line reads, zero-allocation CSPRNG shuffle, pooled proxy/VPN/DNS buffers, and zero-allocation steady-state framing.
+- **Faster Circuit Builds**: Relay-role discovery is capped at 3s so entries without relay-role peers fall back to direct Entry→Exit circuits instead of waiting the full 15s lookup timeout.
+
+### Fixed
+- **SOCKS5 Circuit Replies**: Fixed `streamAdapter.LocalAddr()` returning a nil-IP `*net.TCPAddr`, which caused go-socks5 to fail formatting its success reply and close proxied connections.
+- **Dependencies**: Upgraded `github.com/pion/dtls/v3` to v3.1.14 (six reachable DTLS advisories) and tidied `go.mod`.
+
+---
+
 ## 🚀 Release v2.0.5-alpha — Zero-Allocation Multi-Layer Onion Pipeline & Singleflight DHT Coalescing
 
 **Release Date:** September 2026  

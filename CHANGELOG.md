@@ -4,6 +4,23 @@ All notable changes to **ShadowLink dVPN** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.3-beta.1] - 2026-12-24
+
+### Added
+- **Tor Egress for Exit Nodes**: Exit nodes route egress through a local Tor SOCKS5 proxy (`127.0.0.1:9050`) by default. Override with `SHADOWLINK_TOR_SOCKS`; set it to `off` or `direct` to egress directly (still guarded against private-address SSRF targets). Startup reports Tor reachability.
+- **NAT Traversal Without Port Forwarding**: Exit and relay nodes use libp2p `AutoRelay` with a Kad-DHT routing-table peer source to reserve circuit-v2 slots on public relays and advertise dialable `/p2p-circuit` addresses. UPnP/NAT-PMP port mapping is attempted automatically, and DCUtR hole punching is enabled on all nodes to upgrade relayed connections to direct paths. Provider records are re-announced whenever host addresses change.
+- **Relay Service**: Relay-role nodes run the circuit-v2 relay service.
+
+### Changed
+- **Performance**: Buffered control-line reads preserving pipelined bytes, allocation-free peer shuffle, pooled HTTP/CONNECT/VPN copy buffers and DNS message buffers, and zero-allocation steady-state frame writes.
+- **Faster Circuit Setup**: Relay-role DHT discovery is bounded to 3 seconds so entries with no relay-role peers fall back to direct Entry→Exit circuits without stalling.
+
+### Fixed
+- **SOCKS5 Circuit Replies**: `streamAdapter.LocalAddr()` now returns a valid unspecified IPv4 bind address, fixing go-socks5 closing every proxied connection before sending its success reply. SOCKS5 HTTP and HTTPS traffic works end-to-end through circuits.
+- **Dependencies**: Upgraded `github.com/pion/dtls/v3` to v3.1.14 to address six reachable DTLS vulnerabilities; tidied `go.mod` (`golang.org/x/net` is now a direct dependency).
+
+---
+
 ## [2.0.3-beta] - 2026-11-28
 
 ### Added

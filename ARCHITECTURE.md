@@ -136,6 +136,8 @@ graph LR
 7. **Granular Failure Attribution**: When negotiating 3-hop circuits, errors are partitioned into `relayConnectError` (relay node offline; evicts relay and immediately breaks inner loop to advance to next relay) and `exitConnectError` (exit node offline; evicts exit and tries alternative exits with the same relay).
 8. **Cryptographically Secure Shuffling**: Candidate peer lists are randomized via `cryptoShuffle()` using `crypto/rand.Int`. This eliminates pseudo-random number generator (PRNG) state observation attacks, guaranteeing uniform non-deterministic circuit path selection.
 9. **Ephemeral Key Memory Zeroing**: Intermediate raw X25519 shared secrets (`rawSecret`) are wiped immediately via defer after HKDF derivation, preventing key material persistence in process heap.
+10. **NAT Traversal**: Relay and Exit nodes run `AutoRelay` with a `PeerSource` backed by the Kad-DHT routing table, reserving circuit-v2 slots on reachable public DHT peers. `Announce` re-publishes rendezvous records whenever the host's address set changes, so provider records carry dialable `/p2p-circuit` (or publicly mapped) addresses. UPnP/NAT-PMP port mapping is attempted automatically; hole punching (DCUtR) is enabled on all nodes to upgrade relayed connections to direct paths.
+11. **Tor Exit Egress**: Exit nodes route target egress through a local Tor SOCKS5 proxy (`127.0.0.1:9050`) by default, configured via `SHADOWLINK_TOR_SOCKS`. Disabling Tor (`off`/`direct`) selects the direct egress dialer, which rejects private/loopback/link-local targets as an SSRF guard.
 
 ---
 

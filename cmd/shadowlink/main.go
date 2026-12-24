@@ -111,7 +111,17 @@ func main() {
 		*isEntry, *isRelay, *isExit, *port, *socksPort)
 
 	// Initialise the libp2p host and Kad-DHT discovery service.
-	ds, err := discovery.NewDiscoveryService(ctx, *port, config.DefaultBootstrapPeers)
+	// Relay and exit nodes accept inbound streams, so they need AutoRelay to
+	// obtain a publicly reachable /p2p-circuit address when behind NAT. Entry
+	// nodes only dial out and stay lightweight (hole punching is always on).
+	var discoveryOpts []discovery.DiscoveryOption
+	if *isRelay || *isExit {
+		discoveryOpts = append(discoveryOpts, discovery.WithAutoRelay())
+	}
+	if *isRelay {
+		discoveryOpts = append(discoveryOpts, discovery.WithRelayService())
+	}
+	ds, err := discovery.NewDiscoveryService(ctx, *port, config.DefaultBootstrapPeers, discoveryOpts...)
 	if err != nil {
 		log.Fatalf("Failed to initialise discovery service: %v", err)
 	}

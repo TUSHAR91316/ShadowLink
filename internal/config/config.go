@@ -77,6 +77,12 @@ const DefaultConnectionTimeout = 30 * time.Second
 // consume the whole circuit-building budget.
 const PeerLookupTimeout = 15 * time.Second
 
+// RelayLookupTimeout bounds how long circuit building waits for relay-role nodes
+// before falling back to a direct Entry→Exit circuit. Relay discovery runs
+// concurrently with exit discovery; when no ShadowLink relay nodes are
+// announcing, this prevents a full PeerLookupTimeout stall on every dial.
+const RelayLookupTimeout = 3 * time.Second
+
 // AnnounceRetryInterval is how long a relay/exit node waits before retrying a
 // failed DHT advertisement (e.g. when the routing table is still empty at startup).
 const AnnounceRetryInterval = 2 * time.Minute
