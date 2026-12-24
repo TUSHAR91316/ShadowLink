@@ -207,7 +207,9 @@ jobs:
   build-gui-ios:
     name: GUI (iOS, unsigned)
     needs: ci
-    runs-on: macos-latest
+    # Intel image avoids arm64 hosted-runner capacity queues while still
+    # building the arm64 device + simulator slices via gomobile and Flutter.
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
