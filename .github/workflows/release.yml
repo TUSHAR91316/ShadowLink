@@ -224,10 +224,7 @@ jobs:
       - name: Build iOS XCFramework
         run: |
           gomobile init
-          # -extldflags=-lresolv links libresolv so the BSD resolver symbols
-          # (res_nclose/res_ninit/res_nsearch) used by Go's cgo DNS resolver
-          # resolve when linking the iOS XCFramework.
-          gomobile bind -v -target=ios,iossimulator -ldflags="-checklinkname=0 -extldflags=-lresolv" -o shadowlink_gui/ios/Mobile.xcframework ./mobile
+          gomobile bind -v -target=ios,iossimulator -ldflags=-checklinkname=0 -o shadowlink_gui/ios/Mobile.xcframework ./mobile
 
       - uses: ruby/setup-ruby@v1
         with:
@@ -255,6 +252,13 @@ jobs:
           end
           build_file = embed_phase.add_file_reference(file_ref, true)
           build_file.settings = { 'ATTRIBUTES' => ['CodeSignOnCopy', 'RemoveHeadersOnCopy'] }
+
+          # Go's cgo DNS resolver references BSD resolver symbols
+          # (res_nclose/res_ninit/res_nsearch) from libresolv. Link it into
+          # the iOS app so the Mobile.xcframework c-archive resolves at link time.
+          target.build_configurations.each do |config|
+            config.build_settings['OTHER_LDFLAGS'] = ['$(inherited)', '-lresolv']
+          end
           project.save
           "
 
