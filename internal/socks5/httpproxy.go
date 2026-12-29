@@ -11,16 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
-)
 
-// proxyCopyPool reuses 32 KiB buffers across HTTP proxy responses and CONNECT
-// tunnels so high-concurrency browser traffic avoids per-stream heap churn.
-var proxyCopyPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 32*1024)
-		return &b
-	},
-}
+	"github.com/shadowlink/core/internal/pipe"
+)
 
 // socks5Version is the first byte of every SOCKS5 client greeting.
 const socks5Version = 0x05
@@ -33,6 +26,9 @@ type peekedConn struct {
 }
 
 func (c *peekedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+// CloseWrite lets both proxies tell the client that the server has finished.
+func (c *peekedConn) CloseWrite() error { return pipe.CloseWrite(c.Conn) }
 
 // chanListener is a net.Listener fed by the sniffing accept loop. It lets a
 // standard http.Server serve only the connections identified as HTTP.
@@ -139,9 +135,7 @@ func (p *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	bufPtr := proxyCopyPool.Get().(*[]byte)
-	_, _ = io.CopyBuffer(w, resp.Body, *bufPtr)
-	proxyCopyPool.Put(bufPtr)
+	_, _ = io.Copy(w, resp.Body)
 }
 
 func (p *httpProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
@@ -185,24 +179,7 @@ func (p *httpProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	pipe(client, upstream)
-}
-
-// pipe copies data both ways using pooled buffers and closes both ends when either side finishes.
-func pipe(a, b net.Conn) {
-	done := make(chan struct{}, 2)
-	cp := func(dst, src net.Conn) {
-		bufPtr := proxyCopyPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(dst, src, *bufPtr)
-		proxyCopyPool.Put(bufPtr)
-		done <- struct{}{}
-	}
-	go cp(a, b)
-	go cp(b, a)
-	<-done
-	_ = a.Close()
-	_ = b.Close()
-	<-done
+	_ = pipe.Both(client, upstream)
 }
 
 // sniffTimeout bounds how long an idle client may hold a connection before

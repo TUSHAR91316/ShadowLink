@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +28,9 @@ import (
 // peerCacheTTL is the duration for which discovered DHT peers are cached.
 // Caching eliminates expensive DHT round-trips for consecutive SOCKS5 connections.
 const peerCacheTTL = 45 * time.Second
+
+// seenWindow is how long SeenRecently remembers that a lookup found peers.
+const seenWindow = 10 * time.Minute
 
 // ─── NAT traversal (AutoRelay / hole punching) ───────────────────────────────
 
@@ -54,6 +58,7 @@ type DiscoveryOption func(*discoveryOptions)
 type discoveryOptions struct {
 	autoRelay    bool
 	relayService bool
+	identityFile string
 }
 
 // WithAutoRelay enables libp2p AutoRelay backed by circuit-v2 relays discovered
@@ -194,6 +199,7 @@ func (s *relayPeerSource) candidates(now time.Time, limit int) []peer.AddrInfo {
 	return out
 }
 
+// peerCacheEntry with no peers is a cached empty result.
 type peerCacheEntry struct {
 	peers     []peer.AddrInfo
 	timestamp time.Time
@@ -205,7 +211,8 @@ type DiscoveryService struct {
 	DHT          *dht.IpfsDHT
 	ctx          context.Context // service lifetime; parents coalesced DHT lookups
 	peerCache    map[string]peerCacheEntry
-	cacheMutex   sync.RWMutex
+	lastSeen     map[string]time.Time // last non-empty lookup; kept apart from peerCache so eviction cannot reset it
+	cacheMutex   sync.RWMutex         // guards peerCache and lastSeen
 	requestGroup singleflight.Group
 	advertiseMu  sync.Mutex // serialises DHT provides for this node
 }
@@ -216,7 +223,8 @@ type DiscoveryService struct {
 // Pass listenPort=0 to let the OS assign a free port (recommended for mobile).
 // Pass bootstrapPeers=nil to skip bootstrap (useful for unit tests).
 // Options enable NAT traversal for nodes that accept inbound connections
-// (WithAutoRelay, WithRelayService).
+// (WithAutoRelay, WithRelayService) and keep their peer ID across restarts
+// (WithIdentityFile).
 func NewDiscoveryService(ctx context.Context, listenPort int, bootstrapPeers []string, opts ...DiscoveryOption) (*DiscoveryService, error) {
 	var cfg discoveryOptions
 	for _, opt := range opts {
@@ -246,6 +254,13 @@ func NewDiscoveryService(ctx context.Context, listenPort int, bootstrapPeers []s
 		}),
 	}
 
+	if cfg.identityFile != "" {
+		key, err := loadOrCreateIdentity(cfg.identityFile)
+		if err != nil {
+			return nil, err
+		}
+		hostOpts = append(hostOpts, libp2p.Identity(key))
+	}
 	if cfg.autoRelay || cfg.relayService {
 		// Try to open a port on the router automatically (UPnP / NAT-PMP).
 		// No manual port forwarding: when this succeeds the node becomes
@@ -442,13 +457,14 @@ func (d *DiscoveryService) readvertiseLoop(ctx context.Context, rd *routing.Rout
 
 // FindPeers discovers other nodes announcing a specific rendezvous string.
 // Results are cached in-memory with a 45s TTL to prevent DHT query saturation
-// on bursty connection requests (e.g. web browser page loads).
+// on bursty connection requests (e.g. web browser page loads). For relays an
+// empty result is cached too, because every dial waits for that lookup.
 // Concurrent cache misses are coalesced into a single Kad-DHT lookup via singleflight.
 func (d *DiscoveryService) FindPeers(ctx context.Context, rendezvous string) ([]peer.AddrInfo, error) {
 	// Check cache first
 	d.cacheMutex.RLock()
 	entry, found := d.peerCache[rendezvous]
-	if found && time.Since(entry.timestamp) < peerCacheTTL && len(entry.peers) > 0 {
+	if found && time.Since(entry.timestamp) < peerCacheTTL {
 		cached := make([]peer.AddrInfo, len(entry.peers))
 		copy(cached, entry.peers)
 		d.cacheMutex.RUnlock()
@@ -465,7 +481,7 @@ func (d *DiscoveryService) FindPeers(ctx context.Context, rendezvous string) ([]
 		// slices instead of mutating them in place, and every caller copies the result
 		// returned by the singleflight below, so this saves a redundant copy.
 		d.cacheMutex.RLock()
-		if entry, found := d.peerCache[rendezvous]; found && time.Since(entry.timestamp) < peerCacheTTL && len(entry.peers) > 0 {
+		if entry, found := d.peerCache[rendezvous]; found && time.Since(entry.timestamp) < peerCacheTTL {
 			d.cacheMutex.RUnlock()
 			return entry.peers, nil
 		}
@@ -473,6 +489,9 @@ func (d *DiscoveryService) FindPeers(ctx context.Context, rendezvous string) ([]
 
 		lookupCtx, cancel := context.WithTimeout(d.lifetime(), config.PeerLookupTimeout)
 		defer cancel()
+
+		// Checked before the lookup as well as after: a node that joins meanwhile did not search the network.
+		joined := d.DHT.RoutingTable().Size() > 0
 
 		routingDiscovery := routing.NewRoutingDiscovery(d.DHT)
 		peerChan, err := routingDiscovery.FindPeers(lookupCtx, rendezvous)
@@ -489,14 +508,11 @@ func (d *DiscoveryService) FindPeers(ctx context.Context, rendezvous string) ([]
 			peers = append(peers, p)
 		}
 
-		// Update cache only when peers are found so transient empty queries aren't cached for 45s.
-		if len(peers) > 0 {
-			d.cacheMutex.Lock()
-			d.peerCache[rendezvous] = peerCacheEntry{
-				peers:     peers,
-				timestamp: time.Now(),
-			}
-			d.cacheMutex.Unlock()
+		// The DHT reports no lookup errors: an empty routing table also just yields no
+		// peers. A lookup that ran out of time counts as complete, or every dial would
+		// wait config.PeerLookupTimeout again while no relay is online.
+		if len(peers) > 0 || (joined && d.DHT.RoutingTable().Size() > 0 && d.lifetime().Err() == nil) {
+			d.SetPeers(rendezvous, peers)
 		}
 
 		return peers, nil
@@ -523,6 +539,36 @@ func (d *DiscoveryService) FindPeers(ctx context.Context, rendezvous string) ([]
 	return result, nil
 }
 
+// SetPeers caches peers as the result of a completed lookup of rendezvous. An
+// empty result is kept only for relays; exits must keep being looked up.
+func (d *DiscoveryService) SetPeers(rendezvous string, peers []peer.AddrInfo) {
+	if len(peers) == 0 && rendezvous != config.RendezvousRelay {
+		return
+	}
+	d.cacheMutex.Lock()
+	defer d.cacheMutex.Unlock()
+
+	now := time.Now()
+	if d.peerCache == nil {
+		d.peerCache = make(map[string]peerCacheEntry)
+	}
+	d.peerCache[rendezvous] = peerCacheEntry{peers: slices.Clone(peers), timestamp: now}
+	if len(peers) > 0 {
+		if d.lastSeen == nil {
+			d.lastSeen = make(map[string]time.Time)
+		}
+		d.lastSeen[rendezvous] = now
+	}
+}
+
+// SeenRecently reports whether a lookup of rendezvous found at least one peer
+// within seenWindow, even if every such peer has been evicted since.
+func (d *DiscoveryService) SeenRecently(rendezvous string) bool {
+	d.cacheMutex.RLock()
+	defer d.cacheMutex.RUnlock()
+	return time.Since(d.lastSeen[rendezvous]) < seenWindow
+}
+
 // lifetime returns the context that bounds background DHT work for this service.
 func (d *DiscoveryService) lifetime() context.Context {
 	if d.ctx != nil {
@@ -533,12 +579,13 @@ func (d *DiscoveryService) lifetime() context.Context {
 
 // InvalidatePeer removes a failed peer from the in-memory cache so subsequent dials
 // do not repeatedly attempt to route through a dead or unreachable node.
+// Evicting the last peer drops the entry, so the next FindPeers looks up again.
 func (d *DiscoveryService) InvalidatePeer(rendezvous string, id peer.ID) {
 	d.cacheMutex.Lock()
 	defer d.cacheMutex.Unlock()
 
-	entry, found := d.peerCache[rendezvous]
-	if !found {
+	entry := d.peerCache[rendezvous]
+	if len(entry.peers) == 0 {
 		return
 	}
 
@@ -547,6 +594,10 @@ func (d *DiscoveryService) InvalidatePeer(rendezvous string, id peer.ID) {
 		if p.ID != id {
 			filtered = append(filtered, p)
 		}
+	}
+	if len(filtered) == 0 {
+		delete(d.peerCache, rendezvous)
+		return
 	}
 	entry.peers = filtered
 	d.peerCache[rendezvous] = entry

@@ -3,11 +3,16 @@ package socks5
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	socks5lib "github.com/armon/go-socks5"
+
+	"github.com/shadowlink/core/internal/pipe"
 )
 
 // Server is the local entry proxy that accepts browser/app connections over
@@ -64,6 +69,32 @@ func (remoteResolver) Resolve(ctx context.Context, _ string) (context.Context, n
 	return ctx, nil, nil
 }
 
+// socksUpstream is the circuit side of a SOCKS5 connection. go-socks5 copies the
+// data itself and has no idle limit, so this applies pipe.HalfClosedIdle: a client
+// that left would otherwise keep the circuit open for as long as the server does.
+type socksUpstream struct {
+	net.Conn
+	halfClosed atomic.Bool
+}
+
+func (c *socksUpstream) Read(p []byte) (int, error) {
+	if c.halfClosed.Load() {
+		_ = c.SetReadDeadline(time.Now().Add(pipe.HalfClosedIdle))
+	}
+	return c.Conn.Read(p)
+}
+
+// CloseWrite is called by go-socks5, which ignores the error, once the client
+// has finished sending.
+func (c *socksUpstream) CloseWrite() error {
+	c.halfClosed.Store(true)
+	_ = c.SetReadDeadline(time.Now().Add(pipe.HalfClosedIdle)) // also covers a Read already waiting
+	if err := pipe.CloseWrite(c.Conn); err != nil {
+		return c.Close()
+	}
+	return nil
+}
+
 // NewServer creates a SOCKS5 proxy server that uses dialer for all outbound
 // connections. If dialer is nil, a safe direct-TCP fallback is used (useful for
 // local testing without a live dVPN network).
@@ -77,8 +108,16 @@ func NewServer(port int, dialer DialerFunc) (*Server, error) {
 	}
 
 	server, err := socks5lib.New(&socks5lib.Config{
-		Dial:     dialer,
+		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &socksUpstream{Conn: conn}, nil
+		},
 		Resolver: remoteResolver{},
+		// The library logs the site name when a connection fails.
+		Logger: log.New(io.Discard, "", 0),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("socks5: failed to create server: %w", err)

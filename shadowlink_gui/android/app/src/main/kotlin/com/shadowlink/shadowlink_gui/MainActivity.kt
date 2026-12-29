@@ -65,12 +65,7 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 METHOD_STOP -> {
-                    if (ShadowLinkVpnService.node != null) {
-                        startService(
-                            Intent(this, ShadowLinkVpnService::class.java)
-                                .setAction(ShadowLinkVpnService.ACTION_STOP)
-                        )
-                    }
+                    ShadowLinkVpnService.stop()
                     result.success(true)
                 }
                 METHOD_STATS -> result.success(ShadowLinkVpnService.node?.statsJSON())
@@ -84,6 +79,7 @@ class MainActivity : FlutterActivity() {
             .setAction(ShadowLinkVpnService.ACTION_START)
             .putExtra(ShadowLinkVpnService.EXTRA_PORT, pendingPort)
             .putExtra(ShadowLinkVpnService.EXTRA_VPN, vpn)
+            .putExtra(ShadowLinkVpnService.EXTRA_GENERATION, ShadowLinkVpnService.generation)
         try {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
         } catch (e: Exception) {
@@ -94,7 +90,11 @@ class MainActivity : FlutterActivity() {
     private fun onServiceEvent(event: String, error: String?) {
         when (event) {
             "started" -> finishPending(error)
-            "stopped" -> channel?.invokeMethod(METHOD_STOPPED, null)
+            "stopped" -> {
+                pendingResult?.error("CANCELLED", "The connection was cancelled.", null)
+                pendingResult = null
+                channel?.invokeMethod(METHOD_STOPPED, null)
+            }
         }
     }
 
@@ -111,6 +111,8 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Uses the platform activity-result API that FlutterActivity forwards.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQ_VPN_CONSENT) {
+            // Stopped while the dialog was open.
+            if (pendingResult == null) return
             if (resultCode == RESULT_OK) {
                 launchService(vpn = true)
             } else {

@@ -23,6 +23,12 @@ func startProxy(t *testing.T) (addr string, dialed <-chan string) {
 		var d net.Dialer
 		return d.DialContext(ctx, network, a)
 	}
+	return startProxyWith(t, dialer), ch
+}
+
+// startProxyWith runs a Server on an OS-assigned port with the given dialer.
+func startProxyWith(t *testing.T, dialer DialerFunc) string {
+	t.Helper()
 	srv, err := NewServer(0, dialer)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -37,7 +43,7 @@ func startProxy(t *testing.T) (addr string, dialed <-chan string) {
 			t.Errorf("ListenAndServe: %v", err)
 		}
 	})
-	return srv.Addr().String(), ch
+	return srv.Addr().String()
 }
 
 // TestHTTPProxy_AbsoluteURI verifies plain HTTP requests are forwarded through the dialer.
@@ -155,4 +161,23 @@ func TestDispatch_RejectsUnknownProtocol(t *testing.T) {
 	if _, err := conn.Read(make([]byte, 1)); err == nil {
 		t.Error("expected the connection to be closed for an unsupported protocol")
 	}
+}
+
+// TestHTTPProxy_ConnectReplyAfterHalfClose verifies a CONNECT client that has
+// finished sending still gets the whole reply.
+func TestHTTPProxy_ConnectReplyAfterHalfClose(t *testing.T) {
+	target := serveOnce(t, replyAfterEOF)
+	proxyAddr, _ := startProxy(t)
+	conn := dialLoopback(t, proxyAddr)
+
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d", resp.StatusCode)
+	}
+	checkReplyAfterHalfClose(t, conn, br)
 }

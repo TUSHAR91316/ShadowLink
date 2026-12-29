@@ -1,8 +1,14 @@
 package socks5
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
+	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -172,3 +178,200 @@ type tcpAddrConn struct{ net.Conn }
 
 func (c *tcpAddrConn) LocalAddr() net.Addr  { return &net.TCPAddr{} }
 func (c *tcpAddrConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
+
+// serveOnce accepts one loopback connection, hands it to handle and closes it.
+func serveOnce(t *testing.T, handle func(net.Conn)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		handle(c)
+	}()
+	return ln.Addr().String()
+}
+
+// dialLoopback connects to addr with a deadline, so a missing EOF fails the test.
+func dialLoopback(t *testing.T, addr string) *net.TCPConn {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	return conn.(*net.TCPConn)
+}
+
+// socksConnect asks the proxy for host:port and returns the connection and the
+// reply code.
+func socksConnect(t *testing.T, proxyAddr, host string, port int) (*net.TCPConn, byte) {
+	t.Helper()
+	conn := dialLoopback(t, proxyAddr)
+	req := []byte{5, 1, 0, 5, 1, 0, 3, byte(len(host))}
+	req = append(req, host...)
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := conn.Write(req); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	var reply [12]byte // method choice (2) + IPv4 reply (10)
+	if _, err := io.ReadFull(conn, reply[:]); err != nil {
+		t.Fatalf("read reply: %v", err)
+	}
+	return conn, reply[3]
+}
+
+// socksOpen is socksConnect for a loopback target that must be reachable.
+func socksOpen(t *testing.T, proxyAddr, target string) *net.TCPConn {
+	t.Helper()
+	addr, err := net.ResolveTCPAddr("tcp", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, code := socksConnect(t, proxyAddr, addr.IP.String(), addr.Port)
+	if code != 0 {
+		t.Fatalf("SOCKS reply code = %d", code)
+	}
+	return conn
+}
+
+var longReply = bytes.Repeat([]byte("reply"), 50000)
+
+// replyAfterEOF answers only once the client has finished sending.
+func replyAfterEOF(c net.Conn) {
+	if req, err := io.ReadAll(c); err == nil && string(req) == "request" {
+		_, _ = c.Write(longReply)
+	}
+}
+
+func checkReplyAfterHalfClose(t *testing.T, conn *net.TCPConn, r io.Reader) {
+	t.Helper()
+	if _, err := conn.Write([]byte("request")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, longReply) {
+		t.Fatalf("read %d bytes, %v; want %d", len(got), err, len(longReply))
+	}
+}
+
+// TestSOCKS5_ServerCloses verifies the client sees EOF when the server closes.
+func TestSOCKS5_ServerCloses(t *testing.T) {
+	target := serveOnce(t, func(c net.Conn) { _, _ = c.Write([]byte("body")) })
+	proxyAddr, _ := startProxy(t)
+	conn := socksOpen(t, proxyAddr, target)
+	if got, err := io.ReadAll(conn); err != nil || string(got) != "body" {
+		t.Fatalf("read %q, %v", got, err)
+	}
+}
+
+// TestSOCKS5_ReplyAfterHalfClose verifies a client that has finished sending
+// still gets the whole reply.
+func TestSOCKS5_ReplyAfterHalfClose(t *testing.T) {
+	target := serveOnce(t, replyAfterEOF)
+	proxyAddr, _ := startProxy(t)
+	conn := socksOpen(t, proxyAddr, target)
+	checkReplyAfterHalfClose(t, conn, conn)
+}
+
+// circuitSpy reports when it is closed. Its read deadlines expire at once, so
+// tests need not wait for halfClosedIdle.
+type circuitSpy struct {
+	*net.TCPConn
+	onClose func()
+}
+
+func (c circuitSpy) SetReadDeadline(time.Time) error {
+	return c.TCPConn.SetReadDeadline(time.Unix(1, 0))
+}
+
+func (c circuitSpy) Close() error {
+	c.onClose()
+	return c.TCPConn.Close()
+}
+
+// TestSOCKS5_ClientCloses verifies that when the client leaves, the server sees
+// EOF and the circuit is closed even if the server never closes its side.
+func TestSOCKS5_ClientCloses(t *testing.T) {
+	for name, halfClose := range map[string]bool{"circuit can half-close": true, "circuit cannot half-close": false} {
+		t.Run(name, func(t *testing.T) {
+			sawEOF := make(chan error, 1)
+			release := make(chan struct{})
+			defer close(release)
+			target := serveOnce(t, func(c net.Conn) {
+				_, err := io.ReadAll(c)
+				sawEOF <- err
+				<-release // stay silent and open
+			})
+
+			closed := make(chan struct{})
+			proxyAddr := startProxyWith(t, func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				c, err := d.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				spy := circuitSpy{c.(*net.TCPConn), sync.OnceFunc(func() { close(closed) })}
+				if halfClose {
+					return spy, nil
+				}
+				return struct{ net.Conn }{spy}, nil
+			})
+			_ = socksOpen(t, proxyAddr, target).Close()
+
+			timeout := time.After(5 * time.Second)
+			select {
+			case err := <-sawEOF:
+				if err != nil {
+					t.Errorf("server read: %v", err)
+				}
+			case <-timeout:
+				t.Fatal("server never saw EOF")
+			}
+			select {
+			case <-closed:
+			case <-timeout:
+				t.Fatal("circuit stayed open after the client left")
+			}
+		})
+	}
+}
+
+// TestSOCKS5_FailedDialNotLogged verifies the destination of a failed
+// connection is not printed.
+func TestSOCKS5_FailedDialNotLogged(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	stdout := os.Stdout
+	os.Stdout = w // go-socks5 picks its default log target when the server is made
+	proxyAddr := startProxyWith(t, func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("no circuit")
+	})
+	os.Stdout = stdout
+
+	const host = "secret.shadowlink.invalid"
+	conn, code := socksConnect(t, proxyAddr, host, 443)
+	if code == 0 {
+		t.Error("SOCKS reply reported success for a failed dial")
+	}
+	// The library logs before it closes the connection.
+	if _, err := io.ReadAll(conn); err != nil {
+		t.Fatalf("read to EOF: %v", err)
+	}
+	_ = w.Close()
+	if out, _ := io.ReadAll(r); strings.Contains(string(out), host) {
+		t.Errorf("destination was logged: %q", out)
+	}
+}

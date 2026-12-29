@@ -2,15 +2,11 @@
 
 package sysproxy
 
-import (
-	"log"
-)
+import "fmt"
 
-// EnableSOCKS5 provides a no-op fallback for unsupported OS targets (e.g. BSD, Solaris).
-func EnableSOCKS5(ip string, port int) error {
-	log.Println("Automatic system proxy configuration is not supported on this platform.")
-	log.Printf("Please manually configure your OS proxy to SOCKS5 at %s:%d", ip, port)
-	return nil
+// EnableSOCKS5 reports that automatic configuration is unavailable on this OS (e.g. BSD, Solaris).
+func EnableSOCKS5(host string, port int) error {
+	return fmt.Errorf("sysproxy: automatic system proxy configuration is not supported on this platform; manually configure your OS proxy to SOCKS5 at %s:%d", host, port)
 }
 
 // Disable provides a no-op placeholder for unsupported platforms (e.g. BSD, Solaris).

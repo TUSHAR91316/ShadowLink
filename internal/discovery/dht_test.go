@@ -119,12 +119,19 @@ func TestPeerCache_ConcurrentAccess(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {
-		wg.Add(2)
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
 			ds.cacheMutex.RLock()
 			_ = ds.peerCache[rendezvous]
 			ds.cacheMutex.RUnlock()
+		}()
+		go func() {
+			defer wg.Done()
+			ds.SetPeers(rendezvous, []peer.AddrInfo{p1, p2})
+			if !ds.SeenRecently(rendezvous) {
+				t.Error("SeenRecently = false after SetPeers")
+			}
 		}()
 		go func(iteration int) {
 			defer wg.Done()

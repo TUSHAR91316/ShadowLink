@@ -46,9 +46,11 @@ class NetworkView extends StatelessWidget {
                       mono: true,
                       copyValue: stats.peerId,
                     ),
-                    const InfoRow(
+                    InfoRow(
                       label: 'Key lifetime',
-                      value: 'New identity every time the engine starts',
+                      value: settings.isRelay || settings.isExit
+                          ? 'Kept across restarts, so peers can find this node again'
+                          : 'New identity every time the engine starts',
                     ),
                     const InfoRow(
                         label: 'Protocol', value: kProtocolId, mono: true),

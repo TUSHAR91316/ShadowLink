@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"strconv"
@@ -28,6 +27,8 @@ import (
 	"github.com/xjasonlyu/tun2socks/v2/core"
 	"github.com/xjasonlyu/tun2socks/v2/core/adapter"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+
+	"github.com/shadowlink/core/internal/pipe"
 )
 
 // Dialer opens a TCP connection to addr through a ShadowLink circuit.
@@ -39,24 +40,17 @@ const DefaultDNSUpstream = "1.1.1.1:53"
 const (
 	tcpConnectTimeout = 35 * time.Second
 	dnsQueryTimeout   = 12 * time.Second
+	dnsPooledTimeout  = 3 * time.Second // a silently dead pooled connection must leave time for a fresh one
 	dnsIdleTimeout    = 30 * time.Second
 	dnsMaxMessage     = 65535
 )
 
-var (
-	vpnCopyPool = sync.Pool{
-		New: func() any {
-			b := make([]byte, 32*1024)
-			return &b
-		},
-	}
-	dnsBufPool = sync.Pool{
-		New: func() any {
-			b := make([]byte, dnsMaxMessage)
-			return &b
-		},
-	}
-)
+var dnsBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, dnsMaxMessage)
+		return &b
+	},
+}
 
 // Engine owns the userspace network stack attached to one TUN link endpoint.
 type Engine struct {
@@ -138,7 +132,7 @@ func (h *handler) handleTCP(c net.Conn, dst string) {
 		_ = up.Close()
 	})
 	defer stop()
-	pipe(c, up)
+	_ = pipe.Both(c, up)
 }
 
 func (h *handler) HandleUDP(c adapter.UDPConn) {
@@ -181,31 +175,4 @@ func (h *handler) serveDNS(c net.Conn) {
 
 func endpointAddr(ip string, port uint16) string {
 	return net.JoinHostPort(ip, strconv.Itoa(int(port)))
-}
-
-// pipe copies both ways using pooled buffers and returns once either side is finished.
-func pipe(a, b net.Conn) {
-	done := make(chan struct{}, 2)
-	cp := func(dst, src net.Conn) {
-		bufPtr := vpnCopyPool.Get().(*[]byte)
-		_, _ = io.CopyBuffer(dst, src, *bufPtr)
-		vpnCopyPool.Put(bufPtr)
-		// Half-close so the peer sees EOF while the other direction drains.
-		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
-		}
-		done <- struct{}{}
-	}
-	go cp(a, b)
-	go cp(b, a)
-	<-done
-	// Give the other direction a moment to flush, then force both closed.
-	t := time.NewTimer(5 * time.Second)
-	select {
-	case <-done:
-	case <-t.C:
-	}
-	t.Stop()
-	_ = a.Close()
-	_ = b.Close()
 }

@@ -16,16 +16,27 @@ const _hops = [
   _Hop(Icons.public_rounded, 'Website', 'Sees only the exit'),
 ];
 
+const _hopsWithoutRelay = [
+  _Hop(Icons.laptop_rounded, 'This device', 'Adds one layer'),
+  _Hop(Icons.logout_rounded, 'Exit', 'Sees your IP and the site'),
+  _Hop(Icons.public_rounded, 'Website', 'Sees only the exit'),
+];
+
 /// The route a connection takes, and what each hop is able to learn.
 ///
 /// Two bars under the hops show the encryption layers: the relay layer is
-/// removed at the relay, the exit layer at the exit. This mirrors the v2
+/// removed at the relay, the exit layer at the exit. This mirrors the
 /// protocol, where the destination travels only under the exit key.
 class CircuitPath extends StatelessWidget {
-  const CircuitPath({super.key, required this.active});
+  const CircuitPath({super.key, required this.active, this.noRelay = false});
 
   /// Whether the local proxy is up and circuits are being built on demand.
   final bool active;
+
+  /// No relay is online, so circuits go straight to the exit.
+  final bool noRelay;
+
+  List<_Hop> get _route => noRelay ? _hopsWithoutRelay : _hops;
 
   @override
   Widget build(BuildContext context) {
@@ -36,7 +47,9 @@ class CircuitPath extends StatelessWidget {
 
   Color _hopColor(int i) {
     if (!active) return AppTheme.textFaint;
-    return i == 0 ? AppTheme.ok : (i == 3 ? AppTheme.textDim : AppTheme.layer);
+    return i == 0
+        ? AppTheme.ok
+        : (i == _route.length - 1 ? AppTheme.textDim : AppTheme.layer);
   }
 
   Widget _node(int i) {
@@ -49,12 +62,12 @@ class CircuitPath extends StatelessWidget {
         shape: BoxShape.circle,
         border: Border.all(color: c.withValues(alpha: 0.7), width: 1.4),
       ),
-      child: Icon(_hops[i].icon, size: 18, color: c),
+      child: Icon(_route[i].icon, size: 18, color: c),
     );
   }
 
   Widget _horizontal(double width) {
-    final slot = width / _hops.length;
+    final slot = width / _route.length;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -75,7 +88,7 @@ class CircuitPath extends StatelessWidget {
               ),
               Row(
                 children: [
-                  for (var i = 0; i < _hops.length; i++)
+                  for (var i = 0; i < _route.length; i++)
                     SizedBox(width: slot, child: Center(child: _node(i))),
                 ],
               ),
@@ -86,7 +99,7 @@ class CircuitPath extends StatelessWidget {
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            for (final h in _hops)
+            for (final h in _route)
               SizedBox(
                 width: slot,
                 child: Padding(
@@ -113,9 +126,12 @@ class CircuitPath extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 14),
-        _layerBar('Relay layer', slot / 2, slot * 1.5, AppTheme.layer),
-        const SizedBox(height: 6),
-        _layerBar('Exit layer', slot / 2, slot * 2.5, AppTheme.layerDeep),
+        if (!noRelay) ...[
+          _layerBar('Relay layer', slot / 2, slot * 1.5, AppTheme.layer),
+          const SizedBox(height: 6),
+        ],
+        _layerBar('Exit layer', slot / 2, slot * (_route.length - 1.5),
+            AppTheme.layerDeep),
       ],
     );
   }
@@ -152,7 +168,7 @@ class CircuitPath extends StatelessWidget {
   Widget _vertical() {
     return Column(
       children: [
-        for (var i = 0; i < _hops.length; i++)
+        for (var i = 0; i < _route.length; i++)
           IntrinsicHeight(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -160,7 +176,7 @@ class CircuitPath extends StatelessWidget {
                 Column(
                   children: [
                     _node(i),
-                    if (i < _hops.length - 1)
+                    if (i < _route.length - 1)
                       Expanded(
                         child: Container(
                           width: 1.4,
@@ -176,16 +192,16 @@ class CircuitPath extends StatelessWidget {
                 Expanded(
                   child: Padding(
                     padding: EdgeInsets.only(
-                        top: 2, bottom: i < _hops.length - 1 ? 14 : 0),
+                        top: 2, bottom: i < _route.length - 1 ? 14 : 0),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(_hops[i].name,
+                        Text(_route[i].name,
                             style: const TextStyle(
                                 fontSize: 14,
                                 fontWeight: FontWeight.w600,
                                 color: AppTheme.text)),
-                        Text(_hops[i].knows, style: AppTheme.bodyDim),
+                        Text(_route[i].knows, style: AppTheme.bodyDim),
                       ],
                     ),
                   ),
@@ -206,15 +222,16 @@ class CircuitPath extends StatelessWidget {
 
   /// On narrow screens each hop states how many layers its traffic still has.
   Widget _layerTag(int i) {
-    final text = switch (i) {
-      0 => '2 layers',
+    final layers = _route.length - 2 - i;
+    final text = switch (layers) {
+      2 => '2 layers',
       1 => '1 layer',
-      2 => 'Plain',
+      0 => 'Plain',
       _ => '',
     };
     if (text.isEmpty) return const SizedBox.shrink();
     final color = active
-        ? (i == 2 ? AppTheme.textDim : AppTheme.layer)
+        ? (layers == 0 ? AppTheme.textDim : AppTheme.layer)
         : AppTheme.textFaint;
     return Container(
       margin: const EdgeInsets.only(top: 8),

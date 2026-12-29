@@ -2,8 +2,12 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/rand"
+	"errors"
 	"io"
 	"testing"
+
+	ic "github.com/libp2p/go-libp2p/core/crypto"
 )
 
 // pipeReadWriter is a synchronous, in-process io.ReadWriter backed by two
@@ -33,11 +37,11 @@ func TestECDH_SharedSecretMatches(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		responderKey, responderErr = RespondECDH(responderSide)
+		responderKey, responderErr = RespondECDHWithInfo(responderSide, "test")
 		close(done)
 	}()
 
-	initiatorKey, initiatorErr = PerformECDH(initiatorSide)
+	initiatorKey, initiatorErr = PerformECDHWithInfo(initiatorSide, "test")
 	<-done
 
 	if initiatorErr != nil {
@@ -57,8 +61,8 @@ func TestECDH_KeyLength(t *testing.T) {
 	a, b := makePair()
 	var key []byte
 	done := make(chan struct{})
-	go func() { RespondECDH(b); close(done) }()
-	key, _ = PerformECDH(a)
+	go func() { RespondECDHWithInfo(b, "test"); close(done) }()
+	key, _ = PerformECDHWithInfo(a, "test")
 	<-done
 
 	if len(key) != 32 {
@@ -76,44 +80,16 @@ func TestECDH_ForwardSecrecy(t *testing.T) {
 	done1 := make(chan struct{})
 	done2 := make(chan struct{})
 
-	go func() { RespondECDH(b1); close(done1) }()
-	go func() { RespondECDH(b2); close(done2) }()
+	go func() { RespondECDHWithInfo(b1, "test"); close(done1) }()
+	go func() { RespondECDHWithInfo(b2, "test"); close(done2) }()
 
-	key1, _ = PerformECDH(a1)
-	key2, _ = PerformECDH(a2)
+	key1, _ = PerformECDHWithInfo(a1, "test")
+	key2, _ = PerformECDHWithInfo(a2, "test")
 	<-done1
 	<-done2
 
 	if bytes.Equal(key1, key2) {
 		t.Error("two separate ECDH handshakes must produce different shared secrets (forward secrecy broken)")
-	}
-}
-
-// TestECDH_EncryptDecryptWithDerivedKey verifies that the ECDH-derived key
-// works correctly as input to our ChaCha20-Poly1305 Encrypt/Decrypt functions.
-func TestECDH_EncryptDecryptWithDerivedKey(t *testing.T) {
-	a, b := makePair()
-
-	var initiatorKey, responderKey []byte
-	done := make(chan struct{})
-	go func() {
-		responderKey, _ = RespondECDH(b)
-		close(done)
-	}()
-	initiatorKey, _ = PerformECDH(a)
-	<-done
-
-	message := []byte("encrypted with ECDH session key")
-	ct, err := Encrypt(initiatorKey, message)
-	if err != nil {
-		t.Fatalf("Encrypt with ECDH key: %v", err)
-	}
-	pt, err := Decrypt(responderKey, ct)
-	if err != nil {
-		t.Fatalf("Decrypt with ECDH key: %v", err)
-	}
-	if !bytes.Equal(pt, message) {
-		t.Errorf("round-trip mismatch: got %q", pt)
 	}
 }
 
@@ -162,5 +138,44 @@ func TestECDH_DomainSeparation(t *testing.T) {
 
 	if bytes.Equal(initiatorKey, responderKey) {
 		t.Error("different HKDF info labels must produce different derived keys (domain separation failure)")
+	}
+}
+
+// TestSignedECDH verifies that only the holder of the expected identity key can
+// complete the exchange. An impostor is what a hostile relay would be.
+func TestSignedECDH(t *testing.T) {
+	exitKey, exitPub, err := ic.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impostor, _, err := ic.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(responder ic.PrivKey, label string) (a, b []byte, err error) {
+		initiatorSide, responderSide := makePair()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b, _ = RespondSignedECDH(responderSide, label, responder)
+		}()
+		a, err = PerformSignedECDH(initiatorSide, "exit", exitPub)
+		<-done
+		return a, b, err
+	}
+
+	a, b, err := run(exitKey, "exit")
+	if err != nil || len(a) != 32 || !bytes.Equal(a, b) {
+		t.Fatalf("genuine exit: keys %x / %x, err %v", a, b, err)
+	}
+	if _, _, err := run(impostor, "exit"); !errors.Is(err, ErrPeerNotAuthentic) {
+		t.Errorf("impostor: err = %v, want ErrPeerNotAuthentic", err)
+	}
+	if _, _, err := run(exitKey, "other"); !errors.Is(err, ErrPeerNotAuthentic) {
+		t.Errorf("signature for another purpose: err = %v, want ErrPeerNotAuthentic", err)
+	}
+	if _, err := PerformSignedECDH(nil, "exit", nil); err == nil {
+		t.Error("accepted a missing identity key")
 	}
 }

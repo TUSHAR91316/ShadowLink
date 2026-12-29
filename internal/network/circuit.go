@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,9 +21,11 @@ import (
 	"github.com/shadowlink/core/internal/config"
 	"github.com/shadowlink/core/internal/crypto"
 	"github.com/shadowlink/core/internal/discovery"
-	"github.com/shadowlink/core/internal/onion"
+	"github.com/shadowlink/core/internal/pipe"
 )
 
+// relayConnectError means the relay itself could not be reached, as opposed to a
+// failure further along the path that may be the relay's or the exit's fault.
 type relayConnectError struct {
 	err error
 }
@@ -30,18 +33,41 @@ type relayConnectError struct {
 func (e *relayConnectError) Error() string { return e.err.Error() }
 func (e *relayConnectError) Unwrap() error { return e.err }
 
-type exitConnectError struct {
-	err error
-}
+// ErrNoWorkingRelay means relays are known but none carried the connection. The
+// relay hop is not skipped then: a hostile relay could otherwise fail on purpose
+// to expose the user's IP address to the exit.
+var ErrNoWorkingRelay = errors.New("no relay could carry this connection")
 
-func (e *exitConnectError) Error() string { return e.err.Error() }
-func (e *exitConnectError) Unwrap() error { return e.err }
+var (
+	// errTargetFailed means the exit works but could not reach the site. No peer
+	// is at fault, so nothing is evicted and no other exit is tried.
+	errTargetFailed = errors.New("the exit could not reach this site")
+	// errEgressDown means the exit has no way out to the internet (Tor is down).
+	errEgressDown = errors.New("the exit has no internet access")
+)
 
 // ErrNoExitNodes means the DHT lookup found no exit node other than this one.
 var ErrNoExitNodes = errors.New("no exit nodes found in DHT")
 
-// handshakeTimeout bounds circuit negotiation so unresponsive peers fail fast.
-const handshakeTimeout = 15 * time.Second
+const (
+	// handshakeTimeout bounds how long a serving node waits for its peer's handshake.
+	handshakeTimeout = 15 * time.Second
+
+	// entryHandshakeTimeout bounds the entry's side of one circuit handshake. It
+	// is longer than relayExtendTimeout, so the relay gives up first.
+	entryHandshakeTimeout = 10 * time.Second
+
+	// relayExtendTimeout bounds a relay's search for, and connection to, the exit.
+	relayExtendTimeout = 8 * time.Second
+
+	// egressReplyTimeout is how long the entry waits for the exit to report on
+	// the target. It is longer than egressDialTimeout plus the Tor probe.
+	egressReplyTimeout = 25 * time.Second
+
+	// maxPathFailures is how many different paths a peer may fail on before it is
+	// blamed. One failed relay → exit path does not show which of the two broke it.
+	maxPathFailures = 2
+)
 
 // cryptoShuffle performs a cryptographically secure Fisher-Yates shuffle using crypto/rand
 // to eliminate selection bias and prevent passive traffic analysis attacks against routing paths.
@@ -76,20 +102,17 @@ func randIndex(n uint64) (uint64, error) {
 	}
 }
 
-// DialCircuit builds a multi-hop encrypted circuit through the dVPN network.
+// DialCircuit builds an encrypted circuit to targetAddr:
 //
-// Circuit selection logic:
-//   - If relay nodes are available: Entry → Relay → Exit (3-hop, preferred)
-//   - If no relays are available:   Entry → Exit (1-hop, fallback)
+//   - Entry → Relay → Exit when any relay is known. If none of them works the
+//     dial fails with ErrNoWorkingRelay instead of skipping the hop.
+//   - Entry → Exit only when no relay is online at all. That exit sees both the
+//     user's IP and the destination, so onNoRelay tells the UI to say so.
 //
-// Relay and exit peers are selected using cryptographically secure Fisher-Yates
-// shuffling to prevent a traffic analysis attack where a passive observer could
-// predict the routing path.
-//
-// The 3-hop path uses true Onion Routing: the Entry node independently negotiates
-// ECDH session keys with both the Relay and the Exit node. The Relay never sees
-// plaintext — it only strips one layer of encryption before forwarding.
-func DialCircuit(ctx context.Context, ds *discovery.DiscoveryService, targetNetwork, targetAddr string) (net.Conn, error) {
+// Peers are picked with a cryptographically secure shuffle so that an observer
+// cannot predict the path. The entry agrees on separate keys with the relay and
+// the exit, and the exit proves its identity, so the relay never sees plaintext.
+func DialCircuit(ctx context.Context, ds *discovery.DiscoveryService, targetAddr string, onNoRelay func(bool)) (net.Conn, error) {
 	// Do not log the destination: even local logs can reveal a user's browsing history.
 	log.Printf("DialCircuit: building circuit")
 
@@ -104,9 +127,10 @@ func DialCircuit(ctx context.Context, ds *discovery.DiscoveryService, targetNetw
 	ctx, cancel := context.WithTimeout(ctx, config.DefaultConnectionTimeout)
 	defer cancel()
 
-	// Concurrently query exit and relay nodes to halve initial circuit discovery latency.
+	// Look up both roles at once. The relay lookup must finish: treating a slow
+	// one as "no relays" would silently expose the user's IP to the exit.
 	var exits, relays []peer.AddrInfo
-	var exitErr error
+	var exitErr, relayErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -115,11 +139,7 @@ func DialCircuit(ctx context.Context, ds *discovery.DiscoveryService, targetNetw
 	}()
 	go func() {
 		defer wg.Done()
-		// Give relay-role discovery a short window; if none answer, fall through
-		// to the direct Entry→Exit circuit instead of stalling the whole dial.
-		relayCtx, cancel := context.WithTimeout(ctx, config.RelayLookupTimeout)
-		defer cancel()
-		relays, _ = ds.FindPeers(relayCtx, config.RendezvousRelay)
+		relays, relayErr = ds.FindPeers(ctx, config.RendezvousRelay)
 	}()
 	wg.Wait()
 
@@ -129,75 +149,108 @@ func DialCircuit(ctx context.Context, ds *discovery.DiscoveryService, targetNetw
 	if len(exits) == 0 {
 		return nil, ErrNoExitNodes
 	}
-	// Cryptographically shuffle exit list to randomise routing.
-	cryptoShuffle(exits)
-
-	// Prefer 3-hop routing through a relay node.
-	if len(relays) > 0 {
-		cryptoShuffle(relays)
-		log.Printf("Found %d relay(s) and %d exit(s) — attempting 3-hop circuit", len(relays), len(exits))
-		conn, err := dialViaRelay(ctx, ds, relays, exits, targetAddr)
-		if err == nil {
-			return conn, nil
-		}
-		log.Printf("3-hop routing failed (%v), falling back to direct Entry→Exit circuit", err)
-	} else {
-		log.Printf("No relay nodes found — using direct Entry→Exit circuit")
+	if relayErr != nil {
+		return nil, fmt.Errorf("relay node lookup failed: %w", relayErr)
 	}
+	if len(relays) == 0 && ds.SeenRecently(config.RendezvousRelay) {
+		return nil, ErrNoWorkingRelay // they were there, but failed and were evicted
+	}
+	cryptoShuffle(exits)
+	cryptoShuffle(relays)
 
-	// Fallback: direct Entry→Exit circuit.
-	return dialDirect(ctx, ds, exits, targetAddr)
+	paths := relayPaths(relays, exits)
+	onNoRelay(len(paths) == 0)
+	if len(paths) == 0 {
+		log.Printf("No relay is online — using a direct Entry→Exit circuit; the exit can see this device's IP")
+		return dialDirect(ctx, ds, exits, targetAddr)
+	}
+	return dialViaRelay(ctx, ds, paths, targetAddr)
 }
 
-// dialViaRelay attempts a 3-hop circuit through available relay/exit node combinations.
-// It iterates over all (relay, exit) pairs (skipping same-node combos) until one succeeds.
-func dialViaRelay(ctx context.Context, ds *discovery.DiscoveryService, relays, exits []peer.AddrInfo, targetAddr string) (net.Conn, error) {
-	var lastErr error
-	for _, relay := range relays {
-		if ctx.Err() != nil {
-			break
-		}
-		for _, exit := range exits {
-			if relay.ID == exit.ID {
-				continue // Never use the same node as both relay and exit
-			}
-			conn, err := tryViaRelay(ctx, ds, relay, exit, targetAddr)
-			if err != nil {
-				log.Printf("Relay %s -> Exit %s failed: %v", relay.ID, exit.ID, err)
-				lastErr = err
-				if ctx.Err() != nil {
-					// Out of time budget — the peers are not at fault, so keep them cached.
-					return nil, fmt.Errorf("circuit build aborted: %w", err)
-				}
+// relayPath is one relay and exit to try together.
+type relayPath struct{ relay, exit peer.AddrInfo }
 
-				var rErr *relayConnectError
-				var eErr *exitConnectError
-				if errors.As(err, &rErr) {
-					// The relay node itself is unresponsive; invalidate it and break the inner loop
-					// so we don't waste time trying all other exit nodes with this dead relay.
-					ds.InvalidatePeer(config.RendezvousRelay, relay.ID)
-					break
-				} else if errors.As(err, &eErr) {
-					// The exit node failed; invalidate the exit and try the next exit with this relay.
-					ds.InvalidatePeer(config.RendezvousExit, exit.ID)
-				} else {
-					// Fallback invalidation: if unclassified, invalidate both relay and exit so we don't retry a broken path.
-					ds.InvalidatePeer(config.RendezvousRelay, relay.ID)
-					ds.InvalidatePeer(config.RendezvousExit, exit.ID)
-				}
-				continue
+// relayPaths lists every relay/exit pair of two different nodes, ordered so that
+// neighbouring entries differ in both hops: one bad peer then costs one attempt
+// before the next path avoids it.
+func relayPaths(relays, exits []peer.AddrInfo) []relayPath {
+	paths := make([]relayPath, 0, len(relays)*len(exits))
+	for shift := range exits {
+		for i, relay := range relays {
+			if exit := exits[(i+shift)%len(exits)]; relay.ID != exit.ID {
+				paths = append(paths, relayPath{relay, exit})
 			}
-			log.Printf("3-hop circuit established: Entry -> %s -> %s -> Target", relay.ID, exit.ID)
+		}
+	}
+	return paths
+}
+
+// dialViaRelay tries paths in order until one reaches the target.
+func dialViaRelay(ctx context.Context, ds *discovery.DiscoveryService, paths []relayPath, targetAddr string) (net.Conn, error) {
+	failures := make(map[peer.ID]int)
+	blame := func(rendezvous string, id peer.ID, n int) {
+		if failures[id] += n; failures[id] >= maxPathFailures {
+			ds.InvalidatePeer(rendezvous, id)
+		}
+	}
+
+	// When a path fails without saying which hop broke it, both are suspects. With
+	// only one relay (or exit) to choose from, dropping it would end the dial, so
+	// the other hop takes the blame.
+	relayBlame, exitBlame := 1, 1
+	if !slices.ContainsFunc(paths, func(p relayPath) bool { return p.relay.ID != paths[0].relay.ID }) {
+		relayBlame, exitBlame = 0, maxPathFailures
+	} else if !slices.ContainsFunc(paths, func(p relayPath) bool { return p.exit.ID != paths[0].exit.ID }) {
+		relayBlame, exitBlame = maxPathFailures, 0
+	}
+
+	var lastErr error
+	for _, p := range paths {
+		if failures[p.relay.ID] >= maxPathFailures || failures[p.exit.ID] >= maxPathFailures {
+			continue
+		}
+		conn, err := tryViaRelay(ctx, ds, p.relay, p.exit, targetAddr)
+		if err == nil {
+			log.Printf("3-hop circuit established: Entry -> %s -> %s -> Target", p.relay.ID, p.exit.ID)
 			return conn, nil
 		}
+		if errors.Is(err, errTargetFailed) {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			// Out of time budget — the peers are not at fault, so keep them cached.
+			return nil, fmt.Errorf("circuit build aborted: %w", err)
+		}
+		log.Printf("Relay %s -> Exit %s failed: %v", p.relay.ID, p.exit.ID, err)
+		lastErr = err
+
+		var relayErr *relayConnectError
+		switch {
+		case errors.As(err, &relayErr), errors.Is(err, crypto.ErrPeerNotAuthentic):
+			blame(config.RendezvousRelay, p.relay.ID, maxPathFailures)
+		case errors.Is(err, errEgressDown):
+			blame(config.RendezvousExit, p.exit.ID, maxPathFailures)
+		default:
+			blame(config.RendezvousRelay, p.relay.ID, relayBlame)
+			blame(config.RendezvousExit, p.exit.ID, exitBlame)
+		}
 	}
-	if lastErr == nil {
-		lastErr = ctx.Err()
+	return nil, fmt.Errorf("%w: %w", ErrNoWorkingRelay, lastErr)
+}
+
+// openStream connects to a peer and opens a ShadowLink stream, giving up after
+// config.PeerConnectTimeout so the caller can move on to another peer.
+func openStream(ctx context.Context, ds *discovery.DiscoveryService, p peer.AddrInfo) (libp2pnet.Stream, error) {
+	ctx, cancel := context.WithTimeout(ctx, config.PeerConnectTimeout)
+	defer cancel()
+	if err := ds.Host.Connect(ctx, p); err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
 	}
-	if lastErr == nil {
-		return nil, errors.New("no usable relay/exit combination (relay and exit are the same node)")
+	s, err := ds.Host.NewStream(ctx, p.ID, config.ProtocolID)
+	if err != nil {
+		return nil, fmt.Errorf("open stream: %w", err)
 	}
-	return nil, fmt.Errorf("all relay/exit combinations failed: %w", lastErr)
+	return s, nil
 }
 
 // tryViaRelay builds a true 3-hop onion circuit: Entry → Relay → Exit.
@@ -211,16 +264,13 @@ func dialViaRelay(ctx context.Context, ds *discovery.DiscoveryService, relays, e
 //     bare CONNECT line and exit-encrypted bytes — never the destination.
 //  5. Return a nested libP2PConn: inner is relayConn (relayKey), outer adds exitKey.
 func tryViaRelay(ctx context.Context, ds *discovery.DiscoveryService, relay, exit peer.AddrInfo, targetAddr string) (net.Conn, error) {
-	if err := ds.Host.Connect(ctx, relay); err != nil {
-		return nil, &relayConnectError{err: fmt.Errorf("connect to relay: %w", err)}
-	}
-	stream, err := ds.Host.NewStream(ctx, relay.ID, config.ProtocolID)
+	stream, err := openStream(ctx, ds, relay)
 	if err != nil {
-		return nil, &relayConnectError{err: fmt.Errorf("open stream to relay: %w", err)}
+		return nil, &relayConnectError{err: fmt.Errorf("relay: %w", err)}
 	}
 
 	// Set deadline during circuit handshake so unresponsive peers fail fast.
-	_ = stream.SetDeadline(time.Now().Add(handshakeTimeout))
+	_ = stream.SetDeadline(time.Now().Add(entryHandshakeTimeout))
 
 	// resetOnError ensures the underlying stream is always torn down on failure.
 	success := false
@@ -242,13 +292,13 @@ func tryViaRelay(ctx context.Context, ds *discovery.DiscoveryService, relay, exi
 	}
 
 	// relayConn: all traffic is encrypted with relayKey before hitting the wire.
-	relayConn := newLibP2PConn(streamAdapter{stream}, [][]byte{relayKey})
+	relayConn := newLibP2PConn(streamAdapter{stream}, relayKey, true)
 
 	// Steps 3-4: exit handshake proxied through the relay tunnel. The returned conn
 	// nests the exitKey layer on top of the relayKey layer.
-	exitConn, err := openExitSession(relayConn, targetAddr)
+	exitConn, err := openExitSession(ctx, relayConn, exit.ID, targetAddr)
 	if err != nil {
-		return nil, &exitConnectError{err: err}
+		return nil, err
 	}
 
 	// Clear handshake deadline for normal streaming transfer.
@@ -266,6 +316,9 @@ func dialDirect(ctx context.Context, ds *discovery.DiscoveryService, exits []pee
 			return nil, fmt.Errorf("circuit build aborted: %w", err)
 		}
 		conn, err := tryDirect(ctx, ds, exitNode, targetAddr)
+		if errors.Is(err, errTargetFailed) {
+			return nil, err
+		}
 		if err != nil {
 			log.Printf("Exit node %s failed: %v, trying next...", exitNode.ID, err)
 			lastErr = err
@@ -283,15 +336,12 @@ func dialDirect(ctx context.Context, ds *discovery.DiscoveryService, exits []pee
 
 // tryDirect opens a 1-hop encrypted stream directly to an exit node.
 func tryDirect(ctx context.Context, ds *discovery.DiscoveryService, exitNode peer.AddrInfo, targetAddr string) (net.Conn, error) {
-	if err := ds.Host.Connect(ctx, exitNode); err != nil {
-		return nil, fmt.Errorf("connect to exit: %w", err)
-	}
-	stream, err := ds.Host.NewStream(ctx, exitNode.ID, config.ProtocolID)
+	stream, err := openStream(ctx, ds, exitNode)
 	if err != nil {
-		return nil, fmt.Errorf("open stream to exit: %w", err)
+		return nil, fmt.Errorf("exit: %w", err)
 	}
 
-	_ = stream.SetDeadline(time.Now().Add(handshakeTimeout))
+	_ = stream.SetDeadline(time.Now().Add(entryHandshakeTimeout))
 
 	success := false
 	defer func() {
@@ -300,7 +350,7 @@ func tryDirect(ctx context.Context, ds *discovery.DiscoveryService, exitNode pee
 		}
 	}()
 
-	exitConn, err := openExitSession(streamAdapter{stream}, targetAddr)
+	exitConn, err := openExitSession(ctx, streamAdapter{stream}, exitNode.ID, targetAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -316,24 +366,68 @@ func tryDirect(ctx context.Context, ds *discovery.DiscoveryService, exitNode pee
 // stream for a direct circuit, or the relay-encrypted tunnel for a 3-hop circuit:
 //
 //  1. "CONNECT\n" (no destination).
-//  2. X25519 ECDH with the exit → exitKey using HKDFInfoExit.
+//  2. X25519 ECDH with the exit → exitKey using HKDFInfoExit. The exit signs the
+//     exchange with the key behind exitID, so a relay cannot answer in its place.
 //  3. The fixed-size target record, encrypted with exitKey.
+//  4. One status byte from the exit: whether it reached the target.
 //
 // Because the destination is only ever sent under the exit's key, a relay
 // bridging conn learns neither the target nor (thanks to padding) its length.
-func openExitSession(conn net.Conn, targetAddr string) (*libP2PConn, error) {
+func openExitSession(ctx context.Context, conn net.Conn, exitID peer.ID, targetAddr string) (*libP2PConn, error) {
+	exitPub, err := exitID.ExtractPublicKey()
+	if err != nil {
+		return nil, fmt.Errorf("exit identity: %w", err)
+	}
 	if _, err := fmt.Fprintf(conn, "%s\n", config.ConnectHeader); err != nil {
 		return nil, fmt.Errorf("write CONNECT header: %w", err)
 	}
-	exitKey, err := crypto.PerformECDHWithInfo(conn, config.HKDFInfoExit)
+	exitKey, err := crypto.PerformSignedECDH(conn, config.HKDFInfoExit, exitPub)
 	if err != nil {
 		return nil, fmt.Errorf("ECDH with exit: %w", err)
 	}
-	exitConn := newLibP2PConn(conn, [][]byte{exitKey})
+	exitConn := newLibP2PConn(conn, exitKey, true)
 	if err := writeTargetRecord(exitConn, targetAddr); err != nil {
 		return nil, fmt.Errorf("send target to exit: %w", err)
 	}
+
+	// Reaching the target may take far longer than the handshake (a cold Tor
+	// circuit), but never longer than the caller is prepared to wait.
+	deadline := time.Now().Add(egressReplyTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	if err := readEgressStatus(exitConn); err != nil {
+		return nil, err
+	}
 	return exitConn, nil
+}
+
+// Status bytes the exit sends once it has tried to reach the target.
+const (
+	egressOK byte = iota
+	egressTargetFailed
+	egressDown
+)
+
+// readEgressStatus waits for the exit's report on the target.
+func readEgressStatus(r io.Reader) error {
+	var status [1]byte
+	if _, err := io.ReadFull(r, status[:]); err != nil {
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return errTargetFailed
+		}
+		return fmt.Errorf("read exit status: %w", err)
+	}
+	switch status[0] {
+	case egressOK:
+		return nil
+	case egressDown:
+		return errEgressDown
+	default:
+		return errTargetFailed
+	}
 }
 
 // validateTarget reports whether addr fits in a target record.
@@ -386,77 +480,74 @@ func (s streamAdapter) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4z
 
 // ─── libP2PConn ──────────────────────────────────────────────────────────────
 
-// frameOverhead is the per-layer AEAD cost: 24-byte XChaCha20 nonce + 16-byte Poly1305 tag.
+// frameOverhead is the per-frame AEAD cost: 24-byte XChaCha20 nonce + 16-byte Poly1305 tag.
 const frameOverhead = chacha20poly1305.NonceSizeX + chacha20poly1305.Overhead
 
 // maxWriteChunk is the largest plaintext carried by a single frame. Keeping it at half
-// of config.MaxFrameSize leaves room for every onion layer, so a nested conn's frame
-// (chunk + its own header and overhead) still fits inside one frame of the conn below.
+// of config.MaxFrameSize leaves room for the frame's own header and overhead.
 const maxWriteChunk = config.MaxFrameSize / 2
 
-// libP2PConn wraps any net.Conn to provide layered onion encryption and
-// 4-byte big-endian length-prefix framing.
+// frameSeq is the associated data that numbers the frames of one direction:
+// [direction][8-byte BE counter]. It is authenticated but never sent. A repeated,
+// dropped or reordered frame fails to decrypt, and so does a frame reflected back
+// to its sender, since both directions share one key.
+type frameSeq [9]byte
+
+func newFrameSeq(fromInitiator bool) (s frameSeq) {
+	if fromInitiator {
+		s[0] = 1
+	}
+	return s
+}
+
+func (s *frameSeq) next() {
+	binary.BigEndian.PutUint64(s[1:], binary.BigEndian.Uint64(s[1:])+1)
+}
+
+// libP2PConn wraps any net.Conn with one layer of encryption and 4-byte
+// big-endian length-prefix framing. A circuit through a relay nests two of them.
 //
-// Key optimizations & thread-safety:
-//   - Pre-instantiated cipher.AEAD instances eliminate allocations per packet.
-//   - Separate readMu and writeMu enable full-duplex I/O without lock contention.
-//   - Reused frameBuf, writeBuf, scratchBuf and headerBuf enable zero-allocation
-//     read and write pipelines. headerBuf is a struct field (rather than a local
-//     stack array) because a local array passed through io.ReadFull's interface
-//     call escapes to the heap, costing one allocation per frame.
+// Separate read and write locks allow full-duplex I/O. The buffers are struct
+// fields so the steady state allocates nothing; headerBuf in particular would
+// escape to the heap through io.ReadFull if it were a local array.
 type libP2PConn struct {
 	net.Conn
-	Keys       [][]byte
-	ciphers    []cipher.AEAD
-	onceInit   sync.Once
-	readMu     sync.Mutex
-	readBuf    []byte
-	frameBuf   []byte  // reused across reads to eliminate per-frame heap allocations
-	headerBuf  [4]byte // reused frame-length header buffer (guarded by readMu)
-	writeMu    sync.Mutex
-	writeBuf   []byte // reused across writes to eliminate per-frame heap allocations
-	scratchBuf []byte // reused across multi-layer writes for zero-allocation ping-pong
+	aead cipher.AEAD
+
+	readMu    sync.Mutex
+	readSeq   frameSeq
+	readBuf   []byte
+	frameBuf  []byte
+	headerBuf [4]byte
+
+	writeMu  sync.Mutex
+	writeSeq frameSeq
+	writeBuf []byte
 }
 
-// newLibP2PConn constructs a libP2PConn with pre-instantiated ciphers.
-func newLibP2PConn(conn net.Conn, keys [][]byte) *libP2PConn {
-	c := &libP2PConn{
-		Conn: conn,
-		Keys: keys,
+// newLibP2PConn encrypts conn with key, which must come from a completed key
+// exchange. initiator tells the two ends apart: the entry is always true.
+func newLibP2PConn(conn net.Conn, key []byte, initiator bool) *libP2PConn {
+	aead, err := chacha20poly1305.NewX(key)
+	if err != nil {
+		panic(fmt.Sprintf("newLibP2PConn: %v", err)) // only a wrong key length, a programming error
 	}
-	c.initCiphers()
-	return c
+	return &libP2PConn{
+		Conn:     conn,
+		aead:     aead,
+		readSeq:  newFrameSeq(!initiator),
+		writeSeq: newFrameSeq(initiator),
+	}
 }
 
-func (c *libP2PConn) initCiphers() {
-	c.onceInit.Do(func() {
-		ciphers := make([]cipher.AEAD, len(c.Keys))
-		for i, k := range c.Keys {
-			if len(k) != chacha20poly1305.KeySize {
-				panic(fmt.Sprintf("initCiphers: key %d has invalid length %d, want %d", i, len(k), chacha20poly1305.KeySize))
-			}
-			aead, err := chacha20poly1305.NewX(k)
-			if err != nil {
-				panic(fmt.Sprintf("initCiphers: failed to instantiate cipher for layer %d: %v", i, err))
-			}
-			ciphers[i] = aead
-		}
-		c.ciphers = ciphers
-	})
-}
+// CloseWrite tells the far end that this side has finished sending.
+func (c *libP2PConn) CloseWrite() error { return pipe.CloseWrite(c.Conn) }
 
-// Read decrypts the next onion frame and copies the plaintext into b.
+// Read decrypts the next frame and copies the plaintext into b.
 // Partial reads are buffered in readBuf and served on subsequent calls.
 func (c *libP2PConn) Read(b []byte) (int, error) {
-	c.initCiphers()
-
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
-
-	if len(c.ciphers) == 0 {
-		// Never hand raw wire bytes to the caller as if they were decrypted plaintext.
-		return 0, errors.New("decryption failed: no session keys available")
-	}
 
 	// Drain any leftover plaintext from a prior partial read.
 	if len(c.readBuf) > 0 {
@@ -465,16 +556,12 @@ func (c *libP2PConn) Read(b []byte) (int, error) {
 		return n, nil
 	}
 
-	// Read the 4-byte big-endian frame length into the reusable headerBuf field.
-	// A local stack array would escape to the heap through io.ReadFull's interface
-	// call, costing one allocation per frame; the field is safe because readMu is
-	// held for the whole Read.
 	if _, err := io.ReadFull(c.Conn, c.headerBuf[:]); err != nil {
 		return 0, err
 	}
 	frameLen := binary.BigEndian.Uint32(c.headerBuf[:])
 
-	// Enforce frame size bounds (minimum one layer: 24-byte nonce + 16-byte Poly1305 AEAD tag).
+	// Enforce frame size bounds (minimum: 24-byte nonce + 16-byte Poly1305 AEAD tag).
 	if frameLen < frameOverhead || frameLen > config.MaxFrameSize {
 		return 0, fmt.Errorf("invalid frame length %d (must be between %d and %d): possible protocol violation", frameLen, frameOverhead, config.MaxFrameSize)
 	}
@@ -488,53 +575,32 @@ func (c *libP2PConn) Read(b []byte) (int, error) {
 		return 0, err
 	}
 
-	// Peel each encryption layer in order (outermost first) using zero-allocation in-place decryption.
-	plaintext := frame
-	for i, aead := range c.ciphers {
-		var err error
-		plaintext, err = onion.UnwrapPayloadInPlace(plaintext, aead)
-		if err != nil {
-			return 0, fmt.Errorf("decryption layer %d failed: %w", i, err)
-		}
+	plaintext, err := crypto.DecryptWithAEADInPlace(c.aead, frame, c.readSeq[:])
+	if err != nil {
+		return 0, err
 	}
+	c.readSeq.next()
 
 	n := copy(b, plaintext)
 	if n < len(plaintext) {
-		// plaintext aliases frameBuf under readMu lock; copy the tail into reusable readBuf
-		// to guarantee memory safety for subsequent Read calls.
-		remaining := len(plaintext) - n
-		if cap(c.readBuf) < remaining {
-			c.readBuf = make([]byte, remaining)
-		} else {
-			c.readBuf = c.readBuf[:remaining]
-		}
-		copy(c.readBuf, plaintext[n:])
+		// plaintext aliases frameBuf; copy the tail into the reusable readBuf.
+		c.readBuf = append(c.readBuf[:0], plaintext[n:]...)
 	}
 	return n, nil
 }
 
-// Write encrypts b with all session keys and sends it as one or more framed
-// messages: [4-byte BE length][ciphertext].
+// Write encrypts b and sends it as one or more framed messages:
+// [4-byte BE length][ciphertext].
 //
 // Payloads larger than maxWriteChunk are split across several frames, because the
 // receiver rejects any frame above config.MaxFrameSize as a protocol violation.
-// Optimized with reusable writeBuf and scratchBuf to eliminate heap allocations per write.
 func (c *libP2PConn) Write(b []byte) (int, error) {
-	c.initCiphers()
-
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	if len(c.ciphers) == 0 {
-		return 0, errors.New("encryption failed: no session keys available")
-	}
-
 	written := 0
 	for written < len(b) {
-		chunk := b[written:]
-		if len(chunk) > maxWriteChunk {
-			chunk = chunk[:maxWriteChunk]
-		}
+		chunk := b[written:min(len(b), written+maxWriteChunk)]
 		if err := c.writeFrame(chunk); err != nil {
 			return written, err
 		}
@@ -543,37 +609,22 @@ func (c *libP2PConn) Write(b []byte) (int, error) {
 	return written, nil
 }
 
-// writeFrame wraps p in every onion layer and writes it as a single frame.
+// writeFrame encrypts p and writes it as a single frame.
 // The caller must hold writeMu.
 func (c *libP2PConn) writeFrame(p []byte) error {
-	numLayers := len(c.ciphers)
-	needed := 4 + len(p) + numLayers*frameOverhead
+	needed := 4 + len(p) + frameOverhead
 	if cap(c.writeBuf) < needed {
 		c.writeBuf = make([]byte, needed)
 	}
-
-	var scratch []byte
-	if numLayers > 1 {
-		scratchNeeded := len(p) + (numLayers-1)*frameOverhead
-		if cap(c.scratchBuf) < scratchNeeded {
-			c.scratchBuf = make([]byte, scratchNeeded)
-		}
-		scratch = c.scratchBuf[:0]
-	}
-
-	ciphertext, err := onion.WrapPayloadWithBuffers(p, c.ciphers, c.writeBuf[4:4], scratch)
-	if err != nil {
+	frame := c.writeBuf[:needed]
+	// #nosec G115 -- len(p) <= maxWriteChunk, far below MaxUint32.
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(p)+frameOverhead))
+	// frame[4:] has exactly the needed capacity, so the ciphertext lands in place.
+	if _, err := crypto.EncryptWithAEAD(c.aead, p, frame[4:4], c.writeSeq[:]); err != nil {
 		return fmt.Errorf("encryption failed: %w", err)
 	}
+	c.writeSeq.next()
 
-	frame := c.writeBuf[:4+len(ciphertext)]
-	// Write 4-byte big-endian length prefix directly into the frame header.
-	// #nosec G115 -- len(ciphertext) <= maxWriteChunk + layer overhead, far below MaxUint32.
-	binary.BigEndian.PutUint32(frame[:4], uint32(len(ciphertext)))
-	if &ciphertext[0] != &frame[4] {
-		copy(frame[4:], ciphertext)
-	}
-
-	_, err = c.Conn.Write(frame)
+	_, err := c.Conn.Write(frame)
 	return err
 }

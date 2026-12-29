@@ -13,6 +13,10 @@ const String kDaemonChannel = 'com.shadowlink/daemon';
 /// Must match [config.DefaultSOCKSPort] in the Go config package.
 const int kDefaultSOCKSPort = 1080;
 
+/// The port relay and exit nodes accept peers on.
+/// Must match [config.DefaultP2PPort] in the Go config package.
+const int kP2PPort = 9000;
+
 /// The name of the file written to disk when the user accepts the EULA.
 /// Must match [config.EULAFileName] in the Go config package.
 const String kEulaFileName = '.shadowlink_accepted';
@@ -42,7 +46,7 @@ const String kStatusLinePrefix = 'SLSTAT ';
 const String kDaemonBinaryEnvVar = 'SHADOWLINK_BIN';
 
 /// The libp2p protocol the engine speaks. Must match config.ProtocolID in Go.
-const String kProtocolId = '/shadowlink/2.0.0';
+const String kProtocolId = '/shadowlink/3.0.0';
 
 /// How long a graceful desktop shutdown may take before the daemon is killed.
 const Duration kGracefulStopTimeout = Duration(seconds: 6);
