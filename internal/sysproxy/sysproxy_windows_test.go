@@ -177,7 +177,7 @@ func TestWindows_WithoutBackup(t *testing.T) {
 	setSettings(t, k, ours("127.0.0.1:1088"))
 	enable(t, 1088)
 	disable(t)
-	assertSettings(t, k, proxySettings{new(uint32(0)), new(""), new(proxyBypass)})
+	assertSettings(t, k, proxySettings{new(uint32(0)), nil, new(proxyBypass)})
 }
 
 func TestWindows_UnwritableBackupChangesNothing(t *testing.T) {

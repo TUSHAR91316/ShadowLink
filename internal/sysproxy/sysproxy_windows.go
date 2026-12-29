@@ -125,7 +125,7 @@ func EnableSOCKS5(host string, port int) error {
 	if b, _ := loadBackup[proxySettings](); b != nil && (current.isOurs(b.Address) || current.isOurs(address)) {
 		previous = b.Previous // left by a crash: the backup still has the user's settings
 	} else if current.isOurs(address) {
-		previous.Enable, previous.Server = new(uint32), new(string)
+		previous.Enable, previous.Server = new(uint32), nil // Windows may drop an empty ProxyServer, so remove it
 	}
 	if err := saveBackup(address, previous); err != nil {
 		return err
