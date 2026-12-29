@@ -8,7 +8,7 @@
 | `1.x.x` | ❌ End of Life | Legacy Electron + Python |
 | `< 1.0` | ❌ End of Life | Legacy Python-only |
 
-Only the `master` branch receives security patches. Older releases are not backported.
+Only the `main` branch receives security patches. Older releases are not backported.
 
 ---
 
@@ -25,7 +25,7 @@ We especially welcome reports in these areas:
 | **Memory Safety** | Buffer overflows, use-after-free in the Go binary |
 | **Exit Node Abuse** | The exit node's IP is exposed to third-party traffic — exit node operators could be targeted |
 | **EULA Bypass** | Any mechanism allowing the binary to run without user accepting the EULA |
-| **Proxy Leak** | Windows registry proxy not being restored after crash (system-wide traffic leak) |
+| **Proxy Leak** | Previous system proxy settings not being restored after a crash |
 | **GUI → Daemon IPC** | Process injection, argument injection into the child Go process |
 
 ---
@@ -55,11 +55,15 @@ We will:
 ## Security Architecture Summary
 
 - **Encryption**: XChaCha20-Poly1305 (256-bit key, 192-bit random nonce per message)
+- **Replay Protection**: Each frame authenticates its direction and a frame counter, so repeated, reordered or reflected frames are rejected. A relay can still cut a connection
 - **Key Exchange**: X25519 ECDH (stdlib `crypto/ecdh`) — ephemeral per-session keys
 - **Forward Secrecy**: Yes — each connection uses a fresh ephemeral key pair
-- **Authentication**: AEAD tag provides message authentication (not identity authentication)
+- **Message Authentication**: The AEAD tag protects every frame
+- **Exit Authentication**: The exit signs a label plus both X25519 public keys with its libp2p Ed25519 node key. The client checks this against the exit's peer ID before it sends the destination, so a relay cannot pretend to be the exit. This proves which node answered, not that its operator is honest
+- **Node Keys**: Relays and exits store their node key in `<user config dir>/shadowlink/node-<port>.key`. Anyone who copies this file can pretend to be that node. Clients get a new ID on each start
 - **No Central Server**: The developers operate zero infrastructure — all traffic is P2P
-- **Exit Node Trust**: Exit node operators can see destination IPs; they cannot see source (entry) IPs
+- **Exit Node Trust**: Exit node operators can see destinations. With a relay in the circuit, they cannot see source (entry) IPs
+- **Direct Circuits**: When no relay is online, the client connects straight to the exit. That exit sees both the source IP and the destination, and the app shows a warning. If relays are known but none works, the connection is refused
 
 ---
 

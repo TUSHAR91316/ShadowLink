@@ -1,7 +1,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="ShadowLink dVPN"
            Manufacturer="ShadowLink"
-           Version="2.0.3.0"
+           Version="3.0.0.0"
            UpgradeCode="b7a4c2d1-8e3f-4a5b-9c6d-1e2f3a4b5c6d"
            Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />

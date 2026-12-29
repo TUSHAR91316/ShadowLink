@@ -4,6 +4,46 @@ All notable changes to **ShadowLink dVPN** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0-beta.1] - 2026-12-29
+
+**Everyone must update.** This version cannot talk to v2 nodes. On Android, uninstall the old app once before installing this one.
+
+### Added
+- **Exit Status**: After dialing, the exit sends one encrypted status byte: connected, target failed, or egress unavailable. The client reports "connected" only after that. Of these results, only "egress unavailable" makes it try another exit.
+- **Stable Node IDs**: Relays and exits keep their node ID across restarts in `<user config dir>/shadowlink/node-<port>.key`. Clients get a new ID on each start.
+- **No-Relay Warning**: The app warns when no relay is online, because the exit then sees both the user's IP and the site.
+
+### Changed
+- **Breaking: Protocol v3**: The protocol ID is now `/shadowlink/3.0.0` and the rendezvous names are `shadowlink-v3-relay` and `shadowlink-v3-exit`. Nodes on v2 and v3 cannot talk to each other, so everyone must update.
+- **Relay Hop**: If relays are known but none works, the connection is refused. The client goes straight to the exit only when no relay is online.
+- **Exit Advertising**: Exit nodes advertise themselves only while their Tor proxy (or direct mode) is available, and check again regularly.
+- **Relay Lookup**: An empty relay search is remembered for 45 seconds, so connections do not each wait for a new one.
+- **Desktop App**: Client-only nodes start with `--port 0`, so a busy port 9000 no longer stops them.
+- **Copy Loop**: The proxy, the VPN, relays and exits share one two-way copy loop in the new `internal/pipe` package.
+- **Android Signing**: Release APKs must be signed with the owner's key. Apps signed with an older key must be uninstalled once before updating.
+- **Downloads**: Ready-made programs are no longer stored in git. Get them from [GitHub Releases](https://github.com/TUSHAR91316/ShadowLink/releases).
+
+### Removed
+- `internal/onion`. Each connection object now has one key, and two are nested for the relay route.
+- `crypto.Encrypt`, `crypto.Decrypt`, `crypto.GenerateKey`, `crypto.PerformECDH`, `crypto.RespondECDH` and `config.HKDFInfo`.
+- The old Python code (`legacy_python/`) and two outdated reports in `docs/`. They are still in git history.
+
+### Fixed
+- **Peer Time Limits**: Each peer attempt has its own time limit, so one unreachable peer no longer uses up the 30-second budget.
+- **System Proxy**: The previous proxy settings are saved in `<user config dir>/shadowlink/proxy-backup.json` and restored on exit and by `--reset-proxy`, which the desktop app runs if the engine crashes while the app is open. On Linux without `gsettings`, the program now reports that it could not set the proxy.
+- **Proxy Status**: The app no longer says traffic is routed when the system proxy could not be set.
+- **Port Advice**: When port 9000 is busy, the error names that port instead of pointing to the proxy port setting.
+- **SOCKS5 Connections**: They now close when either side is done. A half-closed connection may stay silent for at most 60 seconds.
+- **DNS Retry**: In VPN mode, a failed DNS query is retried on a new connection, not on another dead one.
+- **Android Cancel**: Cancel now works while the app is still connecting.
+
+### Security
+- **Exit Identity**: The exit signs a label plus both X25519 public keys with its libp2p Ed25519 node key. The client checks this against the exit's peer ID before it sends the destination, so a relay can no longer pretend to be the exit.
+- **Replay Protection**: Each frame now authenticates its direction and a frame counter, so repeated, reordered or reflected frames are rejected.
+- **Private Logs**: Failed SOCKS5 connections no longer write the site name to the log.
+
+---
+
 ## [2.0.3-beta.1] - 2026-12-24
 
 ### Added

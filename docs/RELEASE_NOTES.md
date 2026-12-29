@@ -2,10 +2,27 @@
 
 ---
 
-## 🚀 Release v2.0.3-beta.1 — Tor Exit Egress & Seamless NAT Traversal
+## 🚀 Release v3.0.0-beta.1 — Verified Exits & Protocol v3
 
 **Release Date:** December 2026  
 **Status:** Beta Pre-Release (Current)
+
+**Everyone must update:** v3 cannot talk to v2 nodes. On Android, uninstall the old app once before installing this one.
+
+- **Verified exits**: A relay can no longer pretend to be the exit.
+- **Replay protection**: Repeated, reordered or reflected data is rejected.
+- **No silent relay skip**: If relays are known but none works, the connection is refused. If no relay is online, the app warns you.
+- **System proxy**: Your previous proxy settings are saved and restored, also after a crash.
+- **Android**: Cancel works while connecting.
+
+The full list is in the [changelog](../CHANGELOG.md).
+
+---
+
+## 🚀 Release v2.0.3-beta.1 — Tor Exit Egress & Seamless NAT Traversal
+
+**Release Date:** December 2026  
+**Status:** Beta Pre-Release
 
 ### Added
 - **Tor Egress for Exit Nodes**: Exit operators egress through a local Tor SOCKS5 proxy (`127.0.0.1:9050`) by default, with startup reachability checks. `SHADOWLINK_TOR_SOCKS` overrides the proxy address or disables Tor with `off`/`direct` (direct mode enforces an SSRF guard for private targets).
@@ -25,7 +42,7 @@
 ## 🚀 Release v2.0.5-alpha — Zero-Allocation Multi-Layer Onion Pipeline & Singleflight DHT Coalescing
 
 **Release Date:** September 2026  
-**Status:** Alpha Release (Current)
+**Status:** Alpha Release
 
 ### ⚡ Performance & Zero-Allocation Pipeline
 - **Zero-Allocation Multi-Layer Onion Encapsulation**: Introduced `onion.WrapPayloadWithBuffers` with a ping-pong buffer model between `writeBuf` and `scratchBuf` in `libP2PConn.Write`. Eliminates all intermediate heap slice allocations and extra memory copies during 3-hop circuit data streaming, delivering **>292 MB/s** multi-layer framing throughput.
@@ -103,7 +120,7 @@
 
 ## ⚠️ Legacy Release v1.0.0 — Electron & Python Prototype
 
-**Status:** Deprecated (Archived in `legacy_python/`)
+**Status:** Deprecated (removed from the repository; still in git history)
 
 - Hybrid architecture combining Electron frontend with Python backend subprocess.
 - Single-hop encrypted proxying via AES-256-GCM.
