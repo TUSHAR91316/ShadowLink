@@ -1,241 +1,241 @@
 <p align="center">
-  <img src="docs/assets/shadowlink-logo.svg" width="88" height="88" alt="ShadowLink Logo" />
+  <img src="docs/assets/shadowlink-logo.svg" width="96" height="96" alt="ShadowLink logo" />
 </p>
 
-# 🛡️ ShadowLink — Decentralized Onion-Routed VPN
+<h1 align="center">ShadowLink</h1>
 
-[![Version](https://img.shields.io/badge/version-3.0.0--beta.1-00ffff?style=for-the-badge&logo=shield&logoColor=black)](https://github.com/TUSHAR91316/ShadowLink)
-[![Go Version](https://img.shields.io/badge/Go-1.26.3+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://golang.org/)
-[![Flutter](https://img.shields.io/badge/Flutter-3.x-02569B?style=for-the-badge&logo=flutter&logoColor=white)](https://flutter.dev/)
-[![License](https://img.shields.io/badge/license-MIT-00ff88?style=for-the-badge)](LICENSE)
-[![DHT Protocol](https://img.shields.io/badge/P2P-libp2p%20Kad--DHT-blueviolet?style=for-the-badge)](https://libp2p.io/)
-[![Cryptography](https://img.shields.io/badge/Crypto-XChaCha20--Poly1305%20%7C%20X25519-ff007f?style=for-the-badge)](internal/crypto/)
+<p align="center">
+  A peer-to-peer VPN with onion routing. No company servers, no accounts.
+</p>
 
-> **⚠️ LEGAL DISCLAIMER:** ShadowLink is an open-source, peer-to-peer decentralized network routing utility. The developers operate **zero central infrastructure**, maintain **no servers**, and possess **no cryptographic capability** to monitor, inspect, or intercept network traffic. By downloading, compiling, or using this software, you agree to the terms in [TERMS_AND_CONDITIONS.md](TERMS_AND_CONDITIONS.md) and assume 100% of all legal liability.
+<p align="center">
+  <a href="https://github.com/TUSHAR91316/ShadowLink/releases"><img src="https://img.shields.io/github/v/release/TUSHAR91316/ShadowLink?include_prereleases&label=release" alt="Newest release" /></a>
+  <a href="https://github.com/TUSHAR91316/ShadowLink/actions/workflows/ci.yml"><img src="https://github.com/TUSHAR91316/ShadowLink/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" /></a>
+  <img src="https://img.shields.io/badge/Go-1.26.3%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.26.3 or newer" />
+  <img src="https://img.shields.io/badge/app-Flutter-02569B?logo=flutter&logoColor=white" alt="App made with Flutter" />
+</p>
 
----
-
-## 🌟 What is ShadowLink?
-
-ShadowLink is a decentralized VPN (dVPN) written in Go with a Flutter interface. Instead of routing traffic through central servers, it uses **Multi-Hop Layered Onion Routing** over a serverless **Kademlia Distributed Hash Table (DHT)**.
-
-When a relay is online, connections route through volunteer nodes with nested encryption, so **no single node learns both who you are and where you are going**.
-
-> **Exception:** if no relay is online, ShadowLink connects straight to an exit node. That exit then sees both your IP address and the site you visit. The app shows a warning while this is the case. If relays are known but none of them works, the connection is refused instead.
-
----
-
-## Architecture
-
-```
-┌──────────────┐     EXTEND      ┌──────────────┐     CONNECT     ┌──────────────┐     TCP      ┌──────────────┐
-│  Entry Node  │ ──────────────> │  Relay Node  │ ──────────────> │  Exit Node   │ ───────────> │ Target Host  │
-│ (Your Client)│ [Outer: RelayK] │ (Blind Hop)  │ [Inner: ExitK]  │ (Egress Hop) │ (Cleartext)  │ (Internet)   │
-└──────────────┘                 └──────────────┘                 └──────────────┘              └──────────────┘
-```
-
-### Multi-Hop Onion Routing
-- **Layered Encryption**: Payloads are encrypted in layers. Relay nodes only peel their outer layer (`relayKey`) and forward raw inner ciphertext without accessing plaintext application data.
-- **Perfect Forward Secrecy (PFS)**: Ephemeral X25519 Elliptic-Curve Diffie-Hellman (ECDH) key exchanges generate distinct session keys derived via **HKDF-SHA256** for every circuit.
-- **Authenticated Encryption**: Powered by **XChaCha20-Poly1305 AEAD** with 24-byte random nonces. Each frame is also bound to its direction and its position in the stream, so changed, repeated, reordered or reflected frames are rejected. A relay can still cut a connection.
-- **Verified Exit Identity**: The exit signs the key exchange with its node key, and the client checks the signature against the exit's peer ID before it sends the destination. A relay cannot pretend to be the exit.
-- **Random Peer Selection**: Peers are shuffled using `crypto/rand.Int` Fisher-Yates permutation to prevent PRNG state observation and route prediction.
-- **Deep Packet Inspection (DPI) Resistance**: Structured 4-byte big-endian framed packet streams prevent signature matching and protocol fingerprinting.
-
-### Peer Discovery & Caching (libp2p Kad-DHT)
-- **Zero Central Trackers**: Nodes announce themselves under rendezvous namespaces (`shadowlink-v3-relay`, `shadowlink-v3-exit`) and find peers over the Kademlia DHT.
-- **Thread-Safe Peer Cache**: A 45-second TTL peer cache cuts discovery latency from ~1000–2000ms down to **<1ms** for bursty connections (such as browser page loads with parallel assets).
-- **Fast Eviction on Failure**: Circuit dial failures invalidate dead peers from the cache via `InvalidatePeer()`, avoiding stale connection retries. Each peer attempt has its own time limit, so one unreachable peer cannot use up the 30-second budget.
-- **Auto-Mode**: Nodes use `dht.ModeAuto` to act as a DHT server or client depending on public NAT reachability.
-- **NAT Traversal Without Port Forwarding**: Exit and relay nodes use `AutoRelay` to reserve circuit-v2 slots on public relays discovered through the DHT and advertise `/p2p-circuit` addresses in their provider records. UPnP/NAT-PMP port mapping is attempted automatically, and both ends try hole punching (DCUtR) to get a direct path. If hole punching fails, a node behind a strict NAT cannot be used.
-- **Tor Egress for Exit Nodes**: Exit nodes default to egressing through a local Tor SOCKS5 proxy (`127.0.0.1:9050`); set `SHADOWLINK_TOR_SOCKS` to change the proxy or `off`/`direct` to disable Tor and egress directly (with a private-address SSRF guard). An exit advertises itself only while its Tor proxy (or direct mode) is available, and checks again regularly.
-
-### Throughput & Memory Efficiency
-- **In-Place AEAD Decryption**: Packet parsing uses zero-allocation in-place decryption (`DecryptWithAEADInPlace`), achieving **>1.15 GB/s** decryption throughput per core.
-- **Pooled Stream Bridging**: The proxy, the VPN and relay and exit nodes share one two-way copy loop (`internal/pipe`) with pooled 32 KiB buffers, reducing runtime allocations and GC pressure.
-- **Strict Handshake Deadlines**: Time limits on incoming (15 seconds) and outbound (10 seconds) handshakes protect against slow-loris attacks and hanging peers.
-- **Context Cancellation**: Network dials, stream bridges, and discovery calls propagate contexts so goroutines exit cleanly on disconnect.
-
-### Cross-Platform Support
-- **Desktop**: Native headless daemon and Flutter desktop GUI for Windows, macOS (Intel & Apple Silicon), and Linux with bounded sliding-window telemetry.
-- **Mobile**: Native libraries (`mobile.aar` for Android and `Mobile.xcframework` for iOS) generated via `gomobile`. On Android, a device-wide VPN (`VpnService` with a userspace TCP/IP stack, the same approach as Orbot) routes every app: TCP goes over circuits, DNS is resolved through the exit, and other UDP is blocked so it cannot leak. iOS runs as a local proxy.
+<p align="center">
+  <a href="#download">Download</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#privacy-limits">Privacy limits</a> ·
+  <a href="#help-the-network">Run a node</a> ·
+  <a href="#build-from-source">Build</a>
+</p>
 
 ---
 
-## 📁 Repository Structure
+ShadowLink sends your internet traffic through computers run by volunteers instead of through a VPN company. Your data is encrypted in layers: the first computer (the **relay**) knows who you are but not which site you visit, and the last one (the **exit**) knows the site but not who you are.
 
+> [!WARNING]
+> ShadowLink is **beta** software and depends on volunteers being online. Read the [privacy limits](#privacy-limits) before you rely on it. If your safety depends on staying anonymous, use [Tor Browser](https://www.torproject.org/).
+
+> [!IMPORTANT]
+> Version 3 cannot talk to version 2, so everyone must update. On Android, uninstall the old app once before you install this one.
+
+## Features
+
+- **Onion routing:** two layers of encryption, one for the relay and one for the exit.
+- **Verified exits:** the exit proves its identity before your device tells it which site you want.
+- **No central server:** nodes find each other through a distributed hash table (DHT), a phone book shared between all nodes.
+- **Tor at the exit:** exits send traffic through Tor by default, so volunteers do not expose their own address to the sites you visit.
+- **Whole-device VPN on Android**, and automatic system proxy setup on Windows, macOS and Linux (GNOME).
+- **Your proxy settings are kept:** ShadowLink saves them before changing anything and puts them back when it stops.
+
+## Download
+
+Get the newest version from the [releases page](https://github.com/TUSHAR91316/ShadowLink/releases). Beta versions are marked "Pre-release".
+
+| System | App | Command line only |
+|---|---|---|
+| **Windows** | `shadowlink-gui-windows-x64.zip` | `shadowlink-windows-x64.exe`, `shadowlink-windows-arm64.exe` |
+| **Linux** | `shadowlink-gui-linux-x64.tar.gz` | `shadowlink-linux-x64`, `shadowlink-linux-arm64` |
+| **Android** 7.0+ | `shadowlink-android.apk` | – |
+| **macOS** | [Build from source](#build-from-source) | `shadowlink-macos-apple-silicon`, `shadowlink-macos-intel` |
+| **iOS** | `shadowlink-ios-unsigned.ipa` (you must sign it yourself) | – |
+
+The Windows, macOS and Linux programs are not code-signed, so your system may warn you when you first open them. To check a download, compare its SHA-256 value with the one in `SHA256SUMS.txt` on the same release:
+
+```bash
+sha256sum shadowlink-linux-x64                            # Linux
+shasum -a 256 shadowlink-macos-apple-silicon              # macOS
+Get-FileHash shadowlink-windows-x64.exe                   # Windows PowerShell
 ```
-ShadowLink/
-├── cmd/
-│   └── shadowlink/            # CLI daemon entrypoint & signal handling
-├── internal/
-│   ├── config/                # Centralized protocol constants & port defaults
-│   ├── crypto/                # X25519 ECDH, HKDF-SHA256 & XChaCha20-Poly1305
-│   ├── discovery/             # libp2p host lifecycle & Kademlia DHT routing
-│   ├── network/               # Onion circuit builder, framing, stream handlers & bridge
-│   ├── pipe/                  # Shared two-way copy loop for the proxy, VPN, relay and exit
-│   ├── socks5/                # Local SOCKS5 proxy server with custom onion dialer
-│   └── sysproxy/              # OS-level proxy automation (Windows, macOS, Linux GNOME)
-├── mobile/                    # gomobile export bindings (MobileNode for Swift/Kotlin)
-├── shadowlink_gui/            # Flutter desktop and mobile UI
-├── release/                   # Local build output folder (ready-made programs are on GitHub Releases)
-├── docs/                      # Technical deep-dive documentation & release history
-└── .github/workflows/         # CI/CD cross-compilation matrix (Go, Flutter, gomobile)
+
+## Quick start
+
+### With the app
+
+1. Unpack the download and open `shadowlink_gui`. On Android, install the APK.
+2. Read and accept the terms.
+3. Press the connect button. The app shows whether a relay is in use and warns you if not.
+
+What gets routed depends on your system:
+
+| System | What goes through ShadowLink |
+|---|---|
+| **Android** | All apps. DNS is looked up through the exit. Other UDP traffic, such as QUIC, is blocked so it cannot leak. |
+| **Windows, macOS, Linux (GNOME)** | Apps that follow the system proxy, such as most browsers. Other apps connect directly. |
+| **iOS** | Only apps you set up to use the local proxy at `127.0.0.1:1080`. |
+
+### With the command line
+
+The examples use `shadowlink` for the program. Use the name of the file you downloaded, for example `.\shadowlink-windows-x64.exe`. On Linux and macOS, run `chmod +x <file>` first.
+
+```bash
+# Start the local proxy and point the system at it
+shadowlink --entry --port 0 --sysproxy
 ```
 
----
+The first start asks you to type `I ACCEPT`. Press `Ctrl+C` to stop; your old proxy settings come back.
 
-## 🚀 Quick Start & Installation
+To use it for one program only, leave out `--sysproxy` and set that program's SOCKS5 or HTTP proxy to `127.0.0.1:1080`. This test prints the address that websites see:
 
-Ready-made programs are on [GitHub Releases](https://github.com/TUSHAR91316/ShadowLink/releases). They are not stored in this repository. To build from source, follow the steps below.
+```bash
+curl --socks5-hostname 127.0.0.1:1080 https://api.ipify.org
+```
 
-### Prerequisites
-- **Go**: Version 1.26.3 or newer ([Download Go](https://go.dev/dl/))
-- **Flutter**: Version 3.10+ (for building the GUI)
-- **Git**: For cloning the repository
+## How it works
 
-### 1. Clone & Build the Go Daemon
+```mermaid
+flowchart LR
+    You["Your device<br/>(entry)"] -- "2 layers" --> Relay["Relay<br/>knows you, not the site"]
+    Relay -- "1 layer" --> Exit["Exit<br/>knows the site, not you"]
+    Exit -- "through Tor by default" --> Site["Website"]
+```
+
+1. Your device looks up relays and exits in the DHT and picks one of each at random.
+2. It agrees on one fresh key with the relay, and then, through the relay, on another with the exit. The exit signs this step with its node key, so a relay cannot pretend to be the exit.
+3. Your device sends the site's address, encrypted so that only the exit can read it.
+4. The exit connects to the site, reports whether that worked, and passes data both ways.
+
+If a relay or exit fails, ShadowLink tries others for up to 30 seconds.
+
+| Part | What is used |
+|---|---|
+| Network | [libp2p](https://libp2p.io/) with a Kademlia DHT, protocol `/shadowlink/3.0.0` |
+| Keys | New X25519 keys for every connection, HKDF-SHA256 |
+| Encryption | XChaCha20-Poly1305; changed, repeated or reordered data is rejected |
+| Exit identity | Ed25519 signature, checked against the exit's node ID |
+
+The [architecture guide](docs/ARCHITECTURE.md) describes the protocol byte by byte.
+
+## Privacy limits
+
+- **No relay online:** ShadowLink then connects straight to the exit, which sees both your IP address and the site. The app warns you while this is the case. If relays are known but none works, the connection is refused instead.
+- **The exit can read unencrypted traffic.** Anyone can run an exit. Use HTTPS sites.
+- **The relay and the exit could work together.** If one person runs both, they can link you to the site.
+- **Traffic timing is not hidden.** Someone who can watch both ends of the connection may match them up.
+- **ShadowLink is not disguised.** Your internet provider can tell that you use a peer-to-peer network.
+- **On a computer, only apps that follow the system proxy are covered.** See the [table above](#with-the-app).
+
+Found a security problem? Please report it privately, as described in the [security policy](.github/SECURITY.md).
+
+## Help the network
+
+More relays and exits make ShadowLink faster and more private for everyone. Port forwarding is usually not needed, but behind some strict routers a node cannot be reached. You can switch these roles on in the desktop app's settings or run them from the command line.
+
+**Relay.** Passes on encrypted traffic. It cannot see the content or the site.
+
+```bash
+shadowlink --relay --port 9001
+```
+
+**Exit.** Connects to sites for other people.
+
+> [!CAUTION]
+> As an exit, you carry other people's traffic. Without Tor, sites see **your** IP address, and complaints come to you. Check the law where you live and read the [terms](TERMS_AND_CONDITIONS.md) first.
+
+```bash
+# Needs Tor running on this computer (127.0.0.1:9050)
+shadowlink --exit --port 9002
+```
+
+An exit offers itself to others only while Tor is reachable. Set `SHADOWLINK_TOR_SOCKS` to use another Tor address, or to `direct` to go without Tor.
+
+Relays and exits keep their node ID in `<user config dir>/shadowlink/node-<port>.key`. Keep that file private: anyone who copies it can pretend to be your node.
+
+## Command line options
+
+| Option | Default | What it does |
+|---|---|---|
+| `--entry` | on if no role is given | Use the network: start the local SOCKS5 and HTTP proxy |
+| `--relay` | off | Pass on traffic for others |
+| `--exit` | off | Connect to sites for others |
+| `--port` | `9000` | Port for other nodes (`0` = any free port) |
+| `--socks` | `1080` | Port of the local proxy |
+| `--sysproxy` | off | Point the system proxy at ShadowLink (Windows, macOS, Linux with GNOME) |
+| `--reset-proxy` | | Put back the proxy settings from before ShadowLink, then quit |
+| `--accept-eula` | off | Accept the terms without asking, for servers |
+| `--gui` | off | Used by the desktop app: prints status lines and stops when its input closes |
+
+You can combine roles, for example `--entry --relay`.
+
+| Environment variable | What it does |
+|---|---|
+| `SHADOWLINK_TOR_SOCKS` | Tor address for exits (default `127.0.0.1:9050`), or `direct` for no Tor |
+| `SHADOWLINK_ACCEPT_EULA` | `1` accepts the terms, like `--accept-eula` |
+| `SHADOWLINK_BIN` | Engine file the desktop app should start |
+
+## Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| No internet after a crash | Run `shadowlink --reset-proxy`, or open the app and connect and disconnect once. If an older version left the proxy on, switch it off in your system settings. |
+| "Port 9000 is used by another app" | Start with `--port 0` or another port. |
+| The local proxy port is in use | Choose another port with `--socks`, or in the app's settings. |
+| No exit found | No volunteer may be online right now. Try again later. |
+| System proxy could not be set on Linux | This needs GNOME's `gsettings`. Otherwise set the proxy by hand to `127.0.0.1:1080`. |
+
+## Build from source
+
+You need [Go](https://go.dev/dl/) 1.26.3 or newer. For the app you also need [Flutter](https://docs.flutter.dev/get-started/install); the official builds use 3.47.
 
 ```bash
 git clone https://github.com/TUSHAR91316/ShadowLink.git
 cd ShadowLink
-
-# Download & verify Go module dependencies
-go mod tidy
-
-# Build native binary
-go build -o shadowlink ./cmd/shadowlink
+go build -o shadowlink ./cmd/shadowlink        # on Windows: -o shadowlink.exe
 ```
 
-### 2. Run the CLI Daemon
-
-ShadowLink functions as a modular node. You can run client and routing roles concurrently.
-
-All nodes must run the same protocol version. This version uses `/shadowlink/3.0.0`, which cannot talk to v2 nodes, so everyone must update.
-
-#### 🔹 Client Mode (Entry Node + System Proxy)
-Starts a local SOCKS5 proxy on `127.0.0.1:1080` and configures your OS to route traffic through the dVPN:
-```bash
-# Windows / Linux / macOS
-./shadowlink --entry --socks 1080 --sysproxy
-```
-Your previous proxy settings are saved first and restored when the program stops. On Linux this needs `gsettings` (GNOME); without it, the program reports that it could not set the proxy.
-
-#### Relay Node (Middleman Hop)
-Forward encrypted traffic without seeing plaintext:
-```bash
-./shadowlink --relay --port 9001
-```
-
-#### Exit Node (Internet Egress)
-Forward exit traffic to the internet:
-```bash
-./shadowlink --exit --port 9002
-```
-The exit is advertised only while its Tor proxy is reachable, or while `SHADOWLINK_TOR_SOCKS` is `off` or `direct`.
-
-Relay and exit nodes keep their node ID across restarts. The key is stored in `<user config dir>/shadowlink/node-<port>.key`. Keep this file private. With `--port 0` no key is stored. Clients get a new ID on each start.
-
-#### 🔹 Combined Node
-Run client and relay operations simultaneously:
-```bash
-./shadowlink --entry --relay --port 9000 --socks 1080
-```
-
-#### 🔹 Reset System Proxy
-If needed, restore the proxy settings you had before ShadowLink changed them (saved in `<user config dir>/shadowlink/proxy-backup.json`). This also works after a crash (the desktop app does it for you if the engine crashes while the app is open):
-```bash
-./shadowlink --reset-proxy
-```
-
----
-
-## 🖥️ Running the Flutter GUI
-
-ShadowLink includes a desktop and mobile GUI. It starts the daemon for you, shows live traffic, circuits and peers, and restores the system proxy when you disconnect or close the app.
+That is the whole command line program. To run the desktop app with it:
 
 ```bash
-# Build the engine the app starts (from the repository root)
-go build -o shadowlink.exe ./cmd/shadowlink   # On Windows
-go build -o shadowlink ./cmd/shadowlink       # On macOS / Linux
-
 cd shadowlink_gui
-
-# Fetch dependencies
 flutter pub get
-
-# Run on your desktop platform
-flutter run -d windows    # On Windows
-flutter run -d macos      # On macOS
-flutter run -d linux      # On Linux
+flutter run -d windows                         # or macos, linux
 ```
 
-In a development checkout the GUI uses the newest of `shadowlink(.exe)` at the repository root (from `go build -o shadowlink.exe ./cmd/shadowlink`) and the matching binary in `release/`. Set `SHADOWLINK_BIN` to point it at any other build. Installed builds look for `shadowlink(.exe)` next to the app executable.
+For Android, iOS and signed releases, see the [app guide](shadowlink_gui/README.md).
 
----
-
-### Building the mobile engine
-
-The apps embed the Go engine through gomobile. `-checklinkname=0` is required: libp2p's Android network-interface helper (`wlynxg/anet`) uses a `go:linkname` that current Go linkers reject by default.
+### Run the tests
 
 ```bash
-gomobile bind -target=android -androidapi 24 -ldflags=-checklinkname=0 -o shadowlink_gui/android/app/libs/mobile.aar ./mobile
-gomobile bind -target=ios,iossimulator -ldflags=-checklinkname=0 -o shadowlink_gui/ios/Mobile.xcframework ./mobile
-```
-
----
-
-## 🛠️ CLI Flag Reference
-
-| Flag | Type | Default | Description |
-|---|---|---|---|
-| `--entry` | `bool` | `false` | Run as an Entry client (starts the local proxy: SOCKS5 and HTTP/HTTPS on one port) |
-| `--relay` | `bool` | `false` | Run as a Relay node (transits encrypted traffic) |
-| `--exit` | `bool` | `false` | Run as an Exit node (egresses traffic to the internet) |
-| `--port` | `int` | `9000` | Port for incoming P2P libp2p connections (`0` = OS-assigned) |
-| `--socks` | `int` | `1080` | Port for the local proxy listener (serves SOCKS5 and HTTP proxy clients) |
-| `--sysproxy` | `bool` | `false` | Automatically configure OS system proxy (Windows, macOS, Linux GNOME) |
-| `--reset-proxy` | `bool` | `false` | Restore the system proxy settings saved before ShadowLink changed them, and exit immediately |
-| `--accept-eula` | `bool` | `false` | Accept EULA non-interactively (for headless servers and containers) |
-| `--gui` | `bool` | `false` | Print `SLSTAT {json}` status lines on stdout and shut down gracefully when stdin closes (used by the desktop app) |
-
----
-
-## 🧪 Testing & Verification
-
-ShadowLink includes unit and integration tests covering the cryptographic pipeline, framing integrity, nested relay and exit encryption, and DHT discovery:
-
-```bash
-# Run all Go unit tests with race detection
-go test -race -v ./...
-
-# Run cryptographic & network framing throughput benchmarks
-go test -bench="." -benchmem ./internal/crypto ./internal/network
-
-# Run static analysis
+go test -race ./...                            # needs a C compiler; leave out -race if you have none
 go vet ./...
-
-# Run Flutter GUI analysis
 cd shadowlink_gui && flutter analyze && flutter test
 ```
 
----
+## Project layout
 
-## 📚 Technical Documentation
+| Folder | What is inside |
+|---|---|
+| `cmd/shadowlink` | The command line program |
+| `internal/network` | Building circuits, relays and exits |
+| `internal/crypto` | Key exchange and encryption |
+| `internal/discovery` | Finding other nodes |
+| `internal/socks5`, `internal/vpn` | Local proxy and Android VPN |
+| `internal/sysproxy` | System proxy settings |
+| `mobile` | Go code used by the Android and iOS apps |
+| `shadowlink_gui` | The Flutter app |
 
-- 📖 [**Architecture Deep-Dive**](docs/ARCHITECTURE.md): Wire protocols, stream lifecycle, and packet framing specifications.
-- 🏛️ [**System Architecture Overview**](ARCHITECTURE.md): Architectural component diagrams, sequence diagrams, and threat models.
-- 📦 [**Release Notes**](docs/RELEASE_NOTES.md): Detailed changelog across releases.
-- ⚖️ [**Terms & Conditions**](TERMS_AND_CONDITIONS.md): Complete legal agreement and disclaimers.
+## More documentation
 
----
+- [Changelog](CHANGELOG.md): what changed in each version
+- [System overview](ARCHITECTURE.md): diagrams of the parts and the connection steps
+- [Architecture guide](docs/ARCHITECTURE.md): protocol and code details
+- [Contributing](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md)
 
-## 🤝 Contributing
+## Terms and license
 
-We welcome community contributions! Please review [CONTRIBUTING.md](CONTRIBUTING.md) and our [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before submitting Pull Requests.
-
----
-
-## 📄 License
-
-ShadowLink is open-source software licensed under the [MIT License](LICENSE).
+ShadowLink is open source under the MIT License. The developers run no servers and cannot see your traffic. By using it you accept the [terms and conditions](TERMS_AND_CONDITIONS.md); you are responsible for how you use it.
