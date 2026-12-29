@@ -13,7 +13,7 @@ All contributors and maintainers are expected to adhere to our [Code of Conduct]
 ## 🛠️ Development Environment
 
 ### Prerequisites
-- **Go**: Version 1.22 or higher ([Download](https://go.dev/dl/))
+- **Go**: Version 1.26.3 or newer ([Download](https://go.dev/dl/))
 - **Flutter SDK**: Version 3.10 or higher ([Download](https://flutter.dev/docs/get-started/install))
 - **Git**: For source control
 
@@ -45,6 +45,9 @@ flutter analyze
 # Run Flutter unit and widget tests
 flutter test
 ```
+
+### 3. Android Releases
+Android releases must be signed with the owner's key. See [Android Release Signing](shadowlink_gui/README.md#5-android-release-signing).
 
 ---
 

@@ -4,8 +4,8 @@
 
 # 🛡️ ShadowLink — Decentralized Onion-Routed VPN
 
-[![Version](https://img.shields.io/badge/version-2.0.3--beta.1-00ffff?style=for-the-badge&logo=shield&logoColor=black)](https://github.com/TUSHAR91316/ShadowLink)
-[![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://golang.org/)
+[![Version](https://img.shields.io/badge/version-3.0.0--beta.1-00ffff?style=for-the-badge&logo=shield&logoColor=black)](https://github.com/TUSHAR91316/ShadowLink)
+[![Go Version](https://img.shields.io/badge/Go-1.26.3+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://golang.org/)
 [![Flutter](https://img.shields.io/badge/Flutter-3.x-02569B?style=for-the-badge&logo=flutter&logoColor=white)](https://flutter.dev/)
 [![License](https://img.shields.io/badge/license-MIT-00ff88?style=for-the-badge)](LICENSE)
 [![DHT Protocol](https://img.shields.io/badge/P2P-libp2p%20Kad--DHT-blueviolet?style=for-the-badge)](https://libp2p.io/)
@@ -19,7 +19,9 @@
 
 ShadowLink is a decentralized VPN (dVPN) written in Go with a Flutter interface. Instead of routing traffic through central servers, it uses **Multi-Hop Layered Onion Routing** over a serverless **Kademlia Distributed Hash Table (DHT)**.
 
-Every connection routes through volunteer nodes with nested encryption, so **no single node learns both who you are and where you are going**.
+When a relay is online, connections route through volunteer nodes with nested encryption, so **no single node learns both who you are and where you are going**.
+
+> **Exception:** if no relay is online, ShadowLink connects straight to an exit node. That exit then sees both your IP address and the site you visit. The app shows a warning while this is the case. If relays are known but none of them works, the connection is refused instead.
 
 ---
 
@@ -35,22 +37,23 @@ Every connection routes through volunteer nodes with nested encryption, so **no 
 ### Multi-Hop Onion Routing
 - **Layered Encryption**: Payloads are encrypted in layers. Relay nodes only peel their outer layer (`relayKey`) and forward raw inner ciphertext without accessing plaintext application data.
 - **Perfect Forward Secrecy (PFS)**: Ephemeral X25519 Elliptic-Curve Diffie-Hellman (ECDH) key exchanges generate distinct session keys derived via **HKDF-SHA256** for every circuit.
-- **Authenticated Encryption**: Powered by **XChaCha20-Poly1305 AEAD** with 24-byte random nonces, protecting against tampering, replay, and active MITM attacks.
+- **Authenticated Encryption**: Powered by **XChaCha20-Poly1305 AEAD** with 24-byte random nonces. Each frame is also bound to its direction and its position in the stream, so changed, repeated, reordered or reflected frames are rejected. A relay can still cut a connection.
+- **Verified Exit Identity**: The exit signs the key exchange with its node key, and the client checks the signature against the exit's peer ID before it sends the destination. A relay cannot pretend to be the exit.
 - **Random Peer Selection**: Peers are shuffled using `crypto/rand.Int` Fisher-Yates permutation to prevent PRNG state observation and route prediction.
 - **Deep Packet Inspection (DPI) Resistance**: Structured 4-byte big-endian framed packet streams prevent signature matching and protocol fingerprinting.
 
 ### Peer Discovery & Caching (libp2p Kad-DHT)
-- **Zero Central Trackers**: Nodes announce themselves under rendezvous namespaces (`shadowlink-relay`, `shadowlink-exit`) and find peers over the Kademlia DHT.
+- **Zero Central Trackers**: Nodes announce themselves under rendezvous namespaces (`shadowlink-v3-relay`, `shadowlink-v3-exit`) and find peers over the Kademlia DHT.
 - **Thread-Safe Peer Cache**: A 45-second TTL peer cache cuts discovery latency from ~1000–2000ms down to **<1ms** for bursty connections (such as browser page loads with parallel assets).
-- **Fast Eviction on Failure**: Circuit dial failures invalidate dead peers from the cache via `InvalidatePeer()`, avoiding stale connection retries.
+- **Fast Eviction on Failure**: Circuit dial failures invalidate dead peers from the cache via `InvalidatePeer()`, avoiding stale connection retries. Each peer attempt has its own time limit, so one unreachable peer cannot use up the 30-second budget.
 - **Auto-Mode**: Nodes use `dht.ModeAuto` to act as a DHT server or client depending on public NAT reachability.
-- **NAT Traversal Without Port Forwarding**: Exit and relay nodes use `AutoRelay` to reserve circuit-v2 slots on public relays discovered through the DHT and advertise `/p2p-circuit` addresses in their provider records. UPnP/NAT-PMP port mapping is attempted automatically, and hole punching (DCUtR) upgrades relayed connections to direct paths on both ends.
-- **Tor Egress for Exit Nodes**: Exit nodes default to egressing through a local Tor SOCKS5 proxy (`127.0.0.1:9050`); set `SHADOWLINK_TOR_SOCKS` to change the proxy or `off`/`direct` to disable Tor and egress directly (with a private-address SSRF guard).
+- **NAT Traversal Without Port Forwarding**: Exit and relay nodes use `AutoRelay` to reserve circuit-v2 slots on public relays discovered through the DHT and advertise `/p2p-circuit` addresses in their provider records. UPnP/NAT-PMP port mapping is attempted automatically, and both ends try hole punching (DCUtR) to get a direct path. If hole punching fails, a node behind a strict NAT cannot be used.
+- **Tor Egress for Exit Nodes**: Exit nodes default to egressing through a local Tor SOCKS5 proxy (`127.0.0.1:9050`); set `SHADOWLINK_TOR_SOCKS` to change the proxy or `off`/`direct` to disable Tor and egress directly (with a private-address SSRF guard). An exit advertises itself only while its Tor proxy (or direct mode) is available, and checks again regularly.
 
 ### Throughput & Memory Efficiency
 - **In-Place AEAD Decryption**: Packet parsing uses zero-allocation in-place decryption (`DecryptWithAEADInPlace`), achieving **>1.15 GB/s** decryption throughput per core.
-- **Pooled Stream Bridging**: Relay and exit proxying uses a 32 KiB `sync.Pool` buffer pool (`copyBufferPool`), reducing runtime allocations and GC pressure.
-- **Strict Handshake Deadlines**: 15-second timeouts protect incoming and outbound stream handshakes and ECDH negotiations against slow-loris attacks and hanging peers.
+- **Pooled Stream Bridging**: The proxy, the VPN and relay and exit nodes share one two-way copy loop (`internal/pipe`) with pooled 32 KiB buffers, reducing runtime allocations and GC pressure.
+- **Strict Handshake Deadlines**: Time limits on incoming (15 seconds) and outbound (10 seconds) handshakes protect against slow-loris attacks and hanging peers.
 - **Context Cancellation**: Network dials, stream bridges, and discovery calls propagate contexts so goroutines exit cleanly on disconnect.
 
 ### Cross-Platform Support
@@ -70,12 +73,12 @@ ShadowLink/
 │   ├── crypto/                # X25519 ECDH, HKDF-SHA256 & XChaCha20-Poly1305
 │   ├── discovery/             # libp2p host lifecycle & Kademlia DHT routing
 │   ├── network/               # Onion circuit builder, framing, stream handlers & bridge
-│   ├── onion/                 # Multi-layered payload wrap/unwrap primitives
+│   ├── pipe/                  # Shared two-way copy loop for the proxy, VPN, relay and exit
 │   ├── socks5/                # Local SOCKS5 proxy server with custom onion dialer
-│   └── sysproxy/              # OS-level proxy automation (Windows Registry & POSIX stubs)
+│   └── sysproxy/              # OS-level proxy automation (Windows, macOS, Linux GNOME)
 ├── mobile/                    # gomobile export bindings (MobileNode for Swift/Kotlin)
 ├── shadowlink_gui/            # Flutter desktop and mobile UI
-├── release/                   # Pre-compiled multi-platform release binaries
+├── release/                   # Local build output folder (ready-made programs are on GitHub Releases)
 ├── docs/                      # Technical deep-dive documentation & release history
 └── .github/workflows/         # CI/CD cross-compilation matrix (Go, Flutter, gomobile)
 ```
@@ -84,8 +87,10 @@ ShadowLink/
 
 ## 🚀 Quick Start & Installation
 
+Ready-made programs are on [GitHub Releases](https://github.com/TUSHAR91316/ShadowLink/releases). They are not stored in this repository. To build from source, follow the steps below.
+
 ### Prerequisites
-- **Go**: Version 1.22 or higher ([Download Go](https://go.dev/dl/))
+- **Go**: Version 1.26.3 or newer ([Download Go](https://go.dev/dl/))
 - **Flutter**: Version 3.10+ (for building the GUI)
 - **Git**: For cloning the repository
 
@@ -104,7 +109,9 @@ go build -o shadowlink ./cmd/shadowlink
 
 ### 2. Run the CLI Daemon
 
-ShadowLink functions as a modular node. You can run client and routing roles concurrently:
+ShadowLink functions as a modular node. You can run client and routing roles concurrently.
+
+All nodes must run the same protocol version. This version uses `/shadowlink/3.0.0`, which cannot talk to v2 nodes, so everyone must update.
 
 #### 🔹 Client Mode (Entry Node + System Proxy)
 Starts a local SOCKS5 proxy on `127.0.0.1:1080` and configures your OS to route traffic through the dVPN:
@@ -112,6 +119,7 @@ Starts a local SOCKS5 proxy on `127.0.0.1:1080` and configures your OS to route 
 # Windows / Linux / macOS
 ./shadowlink --entry --socks 1080 --sysproxy
 ```
+Your previous proxy settings are saved first and restored when the program stops. On Linux this needs `gsettings` (GNOME); without it, the program reports that it could not set the proxy.
 
 #### Relay Node (Middleman Hop)
 Forward encrypted traffic without seeing plaintext:
@@ -124,6 +132,9 @@ Forward exit traffic to the internet:
 ```bash
 ./shadowlink --exit --port 9002
 ```
+The exit is advertised only while its Tor proxy is reachable, or while `SHADOWLINK_TOR_SOCKS` is `off` or `direct`.
+
+Relay and exit nodes keep their node ID across restarts. The key is stored in `<user config dir>/shadowlink/node-<port>.key`. Keep this file private. With `--port 0` no key is stored. Clients get a new ID on each start.
 
 #### 🔹 Combined Node
 Run client and relay operations simultaneously:
@@ -132,7 +143,7 @@ Run client and relay operations simultaneously:
 ```
 
 #### 🔹 Reset System Proxy
-If needed, restore OS network settings immediately:
+If needed, restore the proxy settings you had before ShadowLink changed them (saved in `<user config dir>/shadowlink/proxy-backup.json`). This also works after a crash (the desktop app does it for you if the engine crashes while the app is open):
 ```bash
 ./shadowlink --reset-proxy
 ```
@@ -144,6 +155,10 @@ If needed, restore OS network settings immediately:
 ShadowLink includes a desktop and mobile GUI. It starts the daemon for you, shows live traffic, circuits and peers, and restores the system proxy when you disconnect or close the app.
 
 ```bash
+# Build the engine the app starts (from the repository root)
+go build -o shadowlink.exe ./cmd/shadowlink   # On Windows
+go build -o shadowlink ./cmd/shadowlink       # On macOS / Linux
+
 cd shadowlink_gui
 
 # Fetch dependencies
@@ -180,7 +195,7 @@ gomobile bind -target=ios,iossimulator -ldflags=-checklinkname=0 -o shadowlink_g
 | `--port` | `int` | `9000` | Port for incoming P2P libp2p connections (`0` = OS-assigned) |
 | `--socks` | `int` | `1080` | Port for the local proxy listener (serves SOCKS5 and HTTP proxy clients) |
 | `--sysproxy` | `bool` | `false` | Automatically configure OS system proxy (Windows, macOS, Linux GNOME) |
-| `--reset-proxy` | `bool` | `false` | Reset OS system proxy settings and exit immediately |
+| `--reset-proxy` | `bool` | `false` | Restore the system proxy settings saved before ShadowLink changed them, and exit immediately |
 | `--accept-eula` | `bool` | `false` | Accept EULA non-interactively (for headless servers and containers) |
 | `--gui` | `bool` | `false` | Print `SLSTAT {json}` status lines on stdout and shut down gracefully when stdin closes (used by the desktop app) |
 
@@ -188,14 +203,14 @@ gomobile bind -target=ios,iossimulator -ldflags=-checklinkname=0 -o shadowlink_g
 
 ## 🧪 Testing & Verification
 
-ShadowLink includes unit and integration tests covering the cryptographic pipeline, framing integrity, layered onion wrapping, and DHT discovery:
+ShadowLink includes unit and integration tests covering the cryptographic pipeline, framing integrity, nested relay and exit encryption, and DHT discovery:
 
 ```bash
 # Run all Go unit tests with race detection
 go test -race -v ./...
 
 # Run cryptographic & network framing throughput benchmarks
-go test -bench="." -benchmem ./internal/crypto ./internal/network ./internal/onion
+go test -bench="." -benchmem ./internal/crypto ./internal/network
 
 # Run static analysis
 go vet ./...
