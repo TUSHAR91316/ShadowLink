@@ -238,4 +238,4 @@ cd shadowlink_gui && flutter analyze && flutter test
 
 ## Terms and license
 
-ShadowLink is open source under the MIT License. The developers run no servers and cannot see your traffic. By using it you accept the [terms and conditions](TERMS_AND_CONDITIONS.md); you are responsible for how you use it.
+ShadowLink is open source under the [MIT License](LICENSE). The developers run no servers and cannot see your traffic. By using it you accept the [terms and conditions](TERMS_AND_CONDITIONS.md); you are responsible for how you use it.
