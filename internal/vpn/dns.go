@@ -40,11 +40,17 @@ func (d *dnsClient) exchange(ctx context.Context, query []byte) ([]byte, error) 
 	defer cancel()
 
 	for attempt := 0; attempt < 2; attempt++ {
-		conn, pooled, err := d.get(ctx)
+		conn, pooled, err := d.get(ctx, attempt > 0)
 		if err != nil {
 			return nil, err
 		}
-		resp, err := roundTrip(ctx, conn, query)
+		timeout := dnsQueryTimeout
+		if pooled {
+			timeout = dnsPooledTimeout
+		}
+		tripCtx, cancelTrip := context.WithTimeout(ctx, timeout)
+		resp, err := roundTrip(tripCtx, conn, query)
+		cancelTrip()
 		if err == nil {
 			d.put(conn)
 			return resp, nil
@@ -57,13 +63,14 @@ func (d *dnsClient) exchange(ctx context.Context, query []byte) ([]byte, error) 
 	return nil, errors.New("dns: no usable connection")
 }
 
-func (d *dnsClient) get(ctx context.Context) (net.Conn, bool, error) {
+// get returns a pooled connection, or a new one if none is idle or fresh is set.
+func (d *dnsClient) get(ctx context.Context, fresh bool) (net.Conn, bool, error) {
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
 		return nil, false, net.ErrClosed
 	}
-	if n := len(d.idle); n > 0 {
+	if n := len(d.idle); n > 0 && !fresh {
 		c := d.idle[n-1]
 		d.idle = d.idle[:n-1]
 		d.mu.Unlock()

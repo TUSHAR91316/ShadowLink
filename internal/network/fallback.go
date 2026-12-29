@@ -43,12 +43,13 @@ type LocalExitFallback struct {
 }
 
 // NewLocalExitFallback builds circuits through ds and falls back to direct egress.
-// onChange, if non-nil, is called whenever direct mode turns on or off.
-func NewLocalExitFallback(life context.Context, ds *discovery.DiscoveryService, onChange func(direct bool)) *LocalExitFallback {
+// onChange, if non-nil, is called whenever direct mode turns on or off. onNoRelay
+// is passed on to DialCircuit.
+func NewLocalExitFallback(life context.Context, ds *discovery.DiscoveryService, onChange, onNoRelay func(bool)) *LocalExitFallback {
 	return &LocalExitFallback{
 		life: life,
-		circuit: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return DialCircuit(ctx, ds, network, addr)
+		circuit: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return DialCircuit(ctx, ds, addr, onNoRelay)
 		},
 		hasRemote: func(ctx context.Context) bool {
 			exits, err := ds.FindPeers(ctx, config.RendezvousExit)

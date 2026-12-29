@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
+
+	"github.com/shadowlink/core/internal/pipe"
 )
 
 // DialFunc matches the SOCKS5 server's dialer signature.
@@ -27,6 +29,8 @@ type Stats struct {
 	served         atomic.Uint64
 	activeServed   atomic.Int64
 	direct         atomic.Bool
+	noRelay        atomic.Bool
+	proxySet       atomic.Bool
 
 	mu        sync.Mutex
 	lastError string
@@ -54,6 +58,11 @@ type Snapshot struct {
 	// Direct is true while no other exit is online and this entry+exit node
 	// sends its own traffic straight out instead of through circuits.
 	Direct bool `json:"direct,omitempty"`
+	// NoRelay is true while no relay is online and circuits go straight to the
+	// exit, which then sees both this device's IP and the destination.
+	NoRelay bool `json:"no_relay,omitempty"`
+	// ProxySet is true once the OS system proxy really points at this node.
+	ProxySet bool `json:"proxy_set,omitempty"`
 }
 
 // WrapDialer counts circuits and the bytes that flow over them.
@@ -86,6 +95,12 @@ func (s *Stats) TrackServed() (done func()) {
 // SetDirect records whether this node's own traffic is bypassing circuits.
 func (s *Stats) SetDirect(v bool) { s.direct.Store(v) }
 
+// SetNoRelay records whether circuits currently skip the relay hop.
+func (s *Stats) SetNoRelay(v bool) { s.noRelay.Store(v) }
+
+// SetProxySet records whether the OS system proxy points at this node.
+func (s *Stats) SetProxySet(v bool) { s.proxySet.Store(v) }
+
 func (s *Stats) setError(msg string) {
 	s.mu.Lock()
 	s.lastError = msg
@@ -104,6 +119,8 @@ func (s *Stats) Snapshot() Snapshot {
 		Served:         s.served.Load(),
 		ActiveServed:   s.activeServed.Load(),
 		Direct:         s.direct.Load(),
+		NoRelay:        s.noRelay.Load(),
+		ProxySet:       s.proxySet.Load(),
 	}
 	s.mu.Lock()
 	if s.lastError != "" {
@@ -145,6 +162,10 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+// CloseWrite passes a half-close through to the circuit, so the far end learns
+// that this side has finished sending.
+func (c *countingConn) CloseWrite() error { return pipe.CloseWrite(c.Conn) }
 
 func (c *countingConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {

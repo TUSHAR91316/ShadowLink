@@ -3,6 +3,7 @@ package network
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"io"
 	"net"
 	"strings"
@@ -10,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	ic "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"golang.org/x/net/proxy"
 
 	"github.com/shadowlink/core/internal/config"
@@ -37,8 +40,22 @@ func (r *relaySpy) seen() []byte {
 	return append([]byte(nil), r.buf.Bytes()...)
 }
 
+// newIdentity returns a node key and its peer ID.
+func newIdentity(t *testing.T) (ic.PrivKey, peer.ID) {
+	t.Helper()
+	priv, pub, err := ic.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := peer.IDFromPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv, id
+}
+
 // fakeExit plays the exit's side of the handshake and returns the decoded target.
-func fakeExit(t *testing.T, s *pipeStream) <-chan string {
+func fakeExit(t *testing.T, s *pipeStream, identity ic.PrivKey) <-chan string {
 	t.Helper()
 	got := make(chan string, 1)
 	go func() {
@@ -46,12 +63,16 @@ func fakeExit(t *testing.T, s *pipeStream) <-chan string {
 		if line, err := readLineRaw(s); err != nil || line != config.ConnectHeader {
 			return
 		}
-		key, err := crypto.RespondECDHWithInfo(s, config.HKDFInfoExit)
+		key, err := crypto.RespondSignedECDH(s, config.HKDFInfoExit, identity)
 		if err != nil {
 			return
 		}
-		target, err := readTargetRecord(newLibP2PConn(streamAdapter{s}, [][]byte{key}))
+		conn := newLibP2PConn(streamAdapter{s}, key, false)
+		target, err := readTargetRecord(conn)
 		if err != nil {
+			return
+		}
+		if _, err := conn.Write([]byte{egressOK}); err != nil {
 			return
 		}
 		got <- target
@@ -70,9 +91,10 @@ func TestOpenExitSession_RelayNeverSeesTarget(t *testing.T) {
 	for _, target := range targets {
 		entrySide, exitSide := newStreamPair(t)
 		spy := &relaySpy{Conn: streamAdapter{entrySide}}
-		exitGot := fakeExit(t, exitSide)
+		identity, exitID := newIdentity(t)
+		exitGot := fakeExit(t, exitSide, identity)
 
-		if _, err := openExitSession(spy, target); err != nil {
+		if _, err := openExitSession(context.Background(), spy, exitID, target); err != nil {
 			t.Fatalf("openExitSession(%q): %v", target, err)
 		}
 		if got := <-exitGot; got != target {
@@ -120,13 +142,14 @@ func TestHandleExit_EndToEnd(t *testing.T) {
 	entrySide, exitSide := newStreamPair(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	identity, exitID := newIdentity(t)
 	go func() {
 		if line, err := readLineRaw(exitSide); err == nil && line == config.ConnectHeader {
-			handleExit(ctx, exitSide)
+			handleExit(ctx, exitSide, identity)
 		}
 	}()
 
-	conn, err := openExitSession(streamAdapter{entrySide}, ln.Addr().String())
+	conn, err := openExitSession(ctx, streamAdapter{entrySide}, exitID, ln.Addr().String())
 	if err != nil {
 		t.Fatalf("openExitSession: %v", err)
 	}

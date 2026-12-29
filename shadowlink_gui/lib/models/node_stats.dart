@@ -23,6 +23,8 @@ class NodeStats {
     this.rateDown = 0,
     this.vpn = false,
     this.direct = false,
+    this.noRelay = false,
+    this.proxySet = false,
   });
 
   static const empty = NodeStats();
@@ -50,6 +52,13 @@ class NodeStats {
   /// traffic leaves directly from its IP instead of through circuits.
   final bool direct;
 
+  /// No relay is online, so circuits go straight to the exit, which then sees
+  /// both this device's IP and the site.
+  final bool noRelay;
+
+  /// Desktop: the OS system proxy really points at this node now.
+  final bool proxySet;
+
   /// Bytes per second, computed by the app from consecutive samples.
   final double rateUp;
   final double rateDown;
@@ -76,6 +85,8 @@ class NodeStats {
       uptime: asInt('uptime_s'),
       vpn: json['vpn'] as bool? ?? false,
       direct: json['direct'] as bool? ?? false,
+      noRelay: json['no_relay'] as bool? ?? false,
+      proxySet: json['proxy_set'] as bool? ?? false,
     );
   }
 
@@ -105,6 +116,8 @@ class NodeStats {
       rateDown: rate(bytesDown, previous.bytesDown),
       vpn: vpn,
       direct: direct,
+      noRelay: noRelay,
+      proxySet: proxySet,
     );
   }
 

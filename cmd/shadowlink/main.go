@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -117,6 +118,15 @@ func main() {
 	var discoveryOpts []discovery.DiscoveryOption
 	if *isRelay || *isExit {
 		discoveryOpts = append(discoveryOpts, discovery.WithAutoRelay())
+		// Keep the node ID across restarts; otherwise every restart leaves a dead
+		// record in the DHT for clients to try. Named by port, so several nodes on
+		// one machine stay distinct. Clients keep a new ID per run on purpose.
+		if dir, err := os.UserConfigDir(); err != nil {
+			log.Printf("Warning: no config folder, so this node gets a new ID on every start: %v", err)
+		} else if *port != 0 {
+			path := filepath.Join(dir, "shadowlink", fmt.Sprintf("node-%d.key", *port))
+			discoveryOpts = append(discoveryOpts, discovery.WithIdentityFile(path))
+		}
 	}
 	if *isRelay {
 		discoveryOpts = append(discoveryOpts, discovery.WithRelayService())
@@ -157,31 +167,11 @@ func main() {
 			}()
 		}
 		if *isExit {
-			go func() {
+			go announceExit(ctx, config.ExitProbeInterval, network.ProbeTorEgress, func(ctx context.Context) {
 				if err := ds.Announce(ctx, config.RendezvousExit); err != nil {
 					log.Printf("Warning: failed to announce exit role (will retry): %v", err)
 				}
-			}()
-
-			// Probe the Tor egress path in the background so the operator sees
-			// immediately whether circuits through this node can reach the
-			// internet, instead of every connection failing silently.
-			go func() {
-				addr, err := network.ProbeTorEgress(ctx)
-				if ctx.Err() != nil {
-					return // shutting down
-				}
-				switch {
-				case err != nil:
-					log.Printf("Exit: WARNING: Tor SOCKS5 proxy at %s is unreachable: %v", addr, err)
-					log.Printf("Exit: circuits through this node will fail until Tor is running")
-					log.Printf("Exit: start Tor, or set SHADOWLINK_TOR_SOCKS=direct to egress without Tor")
-				case addr == "":
-					log.Printf("Exit: Tor egress disabled — traffic leaves this node directly (sites see this node's IP)")
-				default:
-					log.Printf("Exit: Tor egress proxy reachable at %s", addr)
-				}
-			}()
+			})
 		}
 
 		log.Printf("ShadowLink node ready (role=%s)", role)
@@ -202,14 +192,14 @@ func main() {
 	if *isEntry {
 		log.Printf("Starting SOCKS5 proxy on 127.0.0.1:%d", *socksPort)
 
-		circuitDial := func(dialCtx context.Context, netwk, addr string) (net.Conn, error) {
-			return network.DialCircuit(dialCtx, ds, netwk, addr)
+		circuitDial := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+			return network.DialCircuit(dialCtx, ds, addr, stats.SetNoRelay)
 		}
 		if *isExit {
 			// Circuits never exit through this node itself. When it is the only exit
 			// online, send this device's own traffic straight out rather than failing
 			// every connection; the GUI is told so it can say so.
-			circuitDial = network.NewLocalExitFallback(ctx, ds, stats.SetDirect).Dial
+			circuitDial = network.NewLocalExitFallback(ctx, ds, stats.SetDirect, stats.SetNoRelay).Dial
 		}
 		dialer := stats.WrapDialer(circuitDial)
 
@@ -240,6 +230,7 @@ func main() {
 				log.Printf("Warning: failed to set system proxy: %v", err)
 			} else {
 				proxyConfigured = true
+				stats.SetProxySet(true)
 				log.Println("System proxy configured")
 			}
 		}
@@ -260,6 +251,52 @@ func main() {
 		log.Println("Desktop app closed the control pipe — shutting down gracefully...")
 	}
 	cancel() // Cancel all active dials and DHT operations.
+}
+
+// announceExit advertises the exit role only while its egress works. An exit whose
+// Tor proxy is down would otherwise attract traffic and fail all of it.
+func announceExit(ctx context.Context, interval time.Duration, probe func(context.Context) (string, error), announce func(context.Context)) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var stop context.CancelFunc // non-nil while announcing
+	warned := false
+	for {
+		addr, err := probe(ctx)
+		if ctx.Err() != nil {
+			if stop != nil {
+				stop()
+			}
+			return
+		}
+		switch {
+		case err == nil && stop == nil:
+			if addr == "" {
+				log.Printf("Exit: Tor egress disabled — traffic leaves this node directly (sites see this node's IP)")
+			} else {
+				log.Printf("Exit: Tor egress proxy reachable at %s", addr)
+			}
+			var announceCtx context.Context
+			announceCtx, stop = context.WithCancel(ctx)
+			go announce(announceCtx)
+			warned = false
+		case err != nil:
+			if stop != nil {
+				stop()
+				stop = nil
+			}
+			if !warned {
+				log.Printf("Exit: WARNING: Tor SOCKS5 proxy at %s is unreachable: %v", addr, err)
+				log.Printf("Exit: not advertising this node until Tor is running (checked every %s)", interval)
+				log.Printf("Exit: start Tor, or set SHADOWLINK_TOR_SOCKS=direct to egress without Tor")
+				warned = true
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
 }
 
 // checkEULA prompts the user to accept the Terms & Conditions on first run.

@@ -9,6 +9,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -247,4 +248,65 @@ func TestDNSClient_RejectsBadQueries(t *testing.T) {
 	if _, err := d.exchange(context.Background(), []byte{1, 2, 3}); err == nil {
 		t.Error("expected an error for a truncated query")
 	}
+}
+
+// TestDNSClient_DeadPool verifies one query survives a pool full of dead
+// connections, whether they fail at once or just never answer.
+func TestDNSClient_DeadPool(t *testing.T) {
+	for name, silent := range map[string]bool{"closed": false, "silent": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := &fakeCircuits{serve: dnsServer(0xAB)}
+				d := newDNSClient(f.dial, DefaultDNSUpstream)
+				defer d.close()
+				for range dnsPoolSize {
+					local, remote := net.Pipe()
+					if !silent {
+						_ = remote.Close()
+					}
+					d.put(local)
+				}
+				start := time.Now()
+				resp, err := d.exchange(context.Background(), append([]byte{1, 2}, make([]byte, 10)...))
+				if err != nil {
+					t.Fatalf("exchange: %v", err)
+				}
+				if resp[2] != 0xAB {
+					t.Errorf("response = %x", resp)
+				}
+				if a := f.addrs(); len(a) != 1 {
+					t.Errorf("dialled %v, want one fresh connection", a)
+				}
+				if took := time.Since(start); took > dnsPooledTimeout {
+					t.Errorf("took %v, want at most %v", took, dnsPooledTimeout)
+				}
+			})
+		})
+	}
+}
+
+// TestHandleTCP_StopEndsFlow verifies cancelling the engine ends an idle flow.
+func TestHandleTCP_StopEndsFlow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		app, c := net.Pipe()
+		defer app.Close()
+		circuit, far := net.Pipe()
+		defer far.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		h := &handler{ctx: ctx, cancel: cancel, dial: func(context.Context, string, string) (net.Conn, error) {
+			return circuit, nil
+		}}
+		done := make(chan struct{})
+		go func() { h.handleTCP(c, "192.0.2.1:443"); close(done) }()
+		synctest.Wait() // both directions are now waiting for data
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Error("flow still open after the engine stopped")
+			_ = app.Close()
+			<-done
+		}
+	})
 }

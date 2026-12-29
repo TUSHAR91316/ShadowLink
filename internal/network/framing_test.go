@@ -2,6 +2,7 @@ package network
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"io"
 	"net"
@@ -11,8 +12,9 @@ import (
 
 	libp2pnet "github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"golang.org/x/crypto/chacha20poly1305"
+
 	"github.com/shadowlink/core/internal/config"
-	"github.com/shadowlink/core/internal/crypto"
 )
 
 // pipeStream adapts a net.Conn (from net.Pipe) into the full libp2p network.Stream
@@ -59,12 +61,19 @@ func newStreamPair(t testing.TB) (*pipeStream, *pipeStream) {
 func makeLibP2PConnPair(t testing.TB) (*libP2PConn, *libP2PConn) {
 	t.Helper()
 	s1, s2 := newStreamPair(t)
-	key, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
+	key := newKey(t)
+	return newLibP2PConn(streamAdapter{s1}, key, true),
+		newLibP2PConn(streamAdapter{s2}, key, false)
+}
+
+// newKey returns a random session key.
+func newKey(t testing.TB) []byte {
+	t.Helper()
+	key := make([]byte, chacha20poly1305.KeySize)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
 	}
-	return newLibP2PConn(streamAdapter{s1}, [][]byte{key}),
-		newLibP2PConn(streamAdapter{s2}, [][]byte{key})
+	return key
 }
 
 // TestFraming_RoundTrip verifies encrypt→frame→transmit→deframe→decrypt works end-to-end.
@@ -133,11 +142,11 @@ func TestFraming_MultipleMessages(t *testing.T) {
 // TestFraming_WrongKeyFails verifies AEAD authentication rejects wrong-key decryption.
 func TestFraming_WrongKeyFails(t *testing.T) {
 	s1, s2 := newStreamPair(t)
-	rightKey, _ := crypto.GenerateKey()
-	wrongKey, _ := crypto.GenerateKey()
+	rightKey := newKey(t)
+	wrongKey := newKey(t)
 
-	writer := newLibP2PConn(streamAdapter{s1}, [][]byte{rightKey})
-	reader := newLibP2PConn(streamAdapter{s2}, [][]byte{wrongKey})
+	writer := newLibP2PConn(streamAdapter{s1}, rightKey, true)
+	reader := newLibP2PConn(streamAdapter{s2}, wrongKey, false)
 
 	done := make(chan error, 1)
 	go func() {
@@ -187,21 +196,15 @@ func TestFraming_NestedLayers(t *testing.T) {
 	// Pair 2: Relay <-> Exit
 	relayStreamOut, exitStream := newStreamPair(t)
 
-	relayKey, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatalf("GenerateKey relay: %v", err)
-	}
-	exitKey, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatalf("GenerateKey exit: %v", err)
-	}
+	relayKey := newKey(t)
+	exitKey := newKey(t)
 
 	// 1. Entry side: nested conn (relayKey inner, exitKey outer)
-	entryRelayConn := newLibP2PConn(streamAdapter{entryStream}, [][]byte{relayKey})
-	entryExitConn := newLibP2PConn(entryRelayConn, [][]byte{exitKey})
+	entryRelayConn := newLibP2PConn(streamAdapter{entryStream}, relayKey, true)
+	entryExitConn := newLibP2PConn(entryRelayConn, exitKey, true)
 
 	// 2. Relay side: peels relayKey and bridges to relayStreamOut
-	relayInConn := newLibP2PConn(streamAdapter{relayStreamIn}, [][]byte{relayKey})
+	relayInConn := newLibP2PConn(streamAdapter{relayStreamIn}, relayKey, false)
 	go func() {
 		buf := make([]byte, 4096)
 		for {
@@ -216,7 +219,7 @@ func TestFraming_NestedLayers(t *testing.T) {
 	}()
 
 	// 3. Exit side: peels exitKey
-	exitConn := newLibP2PConn(streamAdapter{exitStream}, [][]byte{exitKey})
+	exitConn := newLibP2PConn(streamAdapter{exitStream}, exitKey, false)
 
 	message := []byte("hello from 3-hop onion circuit!")
 	done := make(chan struct{})
@@ -247,39 +250,6 @@ func TestFraming_NestedLayers(t *testing.T) {
 // BenchmarkFraming_Throughput_4KB measures single-layer framing read/write throughput per operation.
 func BenchmarkFraming_Throughput_4KB(b *testing.B) {
 	writer, reader := makeLibP2PConnPair(b)
-	payload := make([]byte, 4096)
-	readBuf := make([]byte, 4096)
-	b.SetBytes(int64(len(payload)))
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := 0; i < b.N; i++ {
-			if _, err := writer.Write(payload); err != nil {
-				return
-			}
-		}
-	}()
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		if _, err := io.ReadFull(reader, readBuf); err != nil {
-			b.Fatalf("ReadFull: %v", err)
-		}
-	}
-	<-done
-}
-
-// BenchmarkFraming_MultiLayer_Throughput_3Hop measures 3-hop circuit (2 cipher layers) zero-allocation framing.
-func BenchmarkFraming_MultiLayer_Throughput_3Hop(b *testing.B) {
-	s1, s2 := newStreamPair(b)
-	k1, _ := crypto.GenerateKey()
-	k2, _ := crypto.GenerateKey()
-
-	writer := newLibP2PConn(streamAdapter{s1}, [][]byte{k1, k2})
-	reader := newLibP2PConn(streamAdapter{s2}, [][]byte{k1, k2})
-
 	payload := make([]byte, 4096)
 	readBuf := make([]byte, 4096)
 	b.SetBytes(int64(len(payload)))
@@ -378,8 +348,8 @@ func TestFraming_ConcurrentFullDuplex(t *testing.T) {
 // are rejected before attempting unwrap or buffer allocation.
 func TestFraming_InvalidFrameLength(t *testing.T) {
 	s1, s2 := newStreamPair(t)
-	key, _ := crypto.GenerateKey()
-	conn := newLibP2PConn(streamAdapter{s2}, [][]byte{key})
+	key := newKey(t)
+	conn := newLibP2PConn(streamAdapter{s2}, key, false)
 
 	// Inject a frame length header of 10 bytes (too small for 24-byte nonce + 16-byte Poly1305 tag)
 	var badLen [4]byte
@@ -395,8 +365,8 @@ func TestFraming_InvalidFrameLength(t *testing.T) {
 	}
 }
 
-// TestInitCiphers_InvalidKeyPanic verifies that passing invalid key material panics.
-func TestInitCiphers_InvalidKeyPanic(t *testing.T) {
+// TestNewConn_InvalidKeyPanics verifies that passing invalid key material panics.
+func TestNewConn_InvalidKeyPanics(t *testing.T) {
 	s1, _ := newStreamPair(t)
 	defer func() {
 		r := recover()
@@ -405,7 +375,7 @@ func TestInitCiphers_InvalidKeyPanic(t *testing.T) {
 		}
 	}()
 	badKey := []byte("short-key")
-	_ = newLibP2PConn(streamAdapter{s1}, [][]byte{badKey})
+	_ = newLibP2PConn(streamAdapter{s1}, badKey, true)
 }
 
 // TestCryptoShuffle verifies that cryptoShuffle permutes elements without losing or corrupting them.
@@ -466,11 +436,11 @@ func TestFraming_WriteLargerThanMaxFrame(t *testing.T) {
 // (relay + exit) conn stack, where the inner conn re-frames the outer frames.
 func TestFraming_NestedLargeWrite(t *testing.T) {
 	s1, s2 := newStreamPair(t)
-	relayKey, _ := crypto.GenerateKey()
-	exitKey, _ := crypto.GenerateKey()
+	relayKey := newKey(t)
+	exitKey := newKey(t)
 
-	entry := newLibP2PConn(newLibP2PConn(streamAdapter{s1}, [][]byte{relayKey}), [][]byte{exitKey})
-	exit := newLibP2PConn(newLibP2PConn(streamAdapter{s2}, [][]byte{relayKey}), [][]byte{exitKey})
+	entry := newLibP2PConn(newLibP2PConn(streamAdapter{s1}, relayKey, true), exitKey, true)
+	exit := newLibP2PConn(newLibP2PConn(streamAdapter{s2}, relayKey, false), exitKey, false)
 
 	large := make([]byte, 2*config.MaxFrameSize)
 	for i := range large {
@@ -492,19 +462,6 @@ func TestFraming_NestedLargeWrite(t *testing.T) {
 	}
 	if !bytes.Equal(received, large) {
 		t.Error("nested oversized payload round-trip mismatch")
-	}
-}
-
-// TestFraming_NoKeysReadFails verifies a conn without session keys refuses to
-// return raw wire bytes as plaintext.
-func TestFraming_NoKeysReadFails(t *testing.T) {
-	s1, _ := newStreamPair(t)
-	c := newLibP2PConn(streamAdapter{s1}, nil)
-	if _, err := c.Read(make([]byte, 16)); err == nil {
-		t.Error("Read without session keys must fail")
-	}
-	if _, err := c.Write([]byte("x")); err == nil {
-		t.Error("Write without session keys must fail")
 	}
 }
 
@@ -583,4 +540,50 @@ func TestFraming_SteadyStateZeroAllocs(t *testing.T) {
 		}
 		close(stop)
 	}()
+}
+
+// captureConn records what is written, so a test can deliver it as it likes.
+type captureConn struct {
+	net.Conn
+	buf bytes.Buffer
+}
+
+func (c *captureConn) Write(b []byte) (int, error) { return c.buf.Write(b) }
+func (c *captureConn) Read(b []byte) (int, error)  { return c.buf.Read(b) }
+
+// TestFraming_RejectsReplayReorderAndReflection covers what a hostile relay can
+// do with frames it cannot decrypt.
+func TestFraming_RejectsReplayReorderAndReflection(t *testing.T) {
+	key := newKey(t)
+	var wire captureConn
+	sender := newLibP2PConn(&wire, key, true)
+	frame := func(msg string) []byte {
+		if _, err := sender.Write([]byte(msg)); err != nil {
+			t.Fatal(err)
+		}
+		return append([]byte(nil), wire.buf.Next(wire.buf.Len())...)
+	}
+	first, second := frame("one"), frame("two")
+
+	read := func(initiator bool, frames ...[]byte) error {
+		c := newLibP2PConn(&captureConn{buf: *bytes.NewBuffer(bytes.Join(frames, nil))}, key, initiator)
+		for range frames {
+			if _, err := c.Read(make([]byte, 16)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := read(false, first, second); err != nil {
+		t.Fatalf("frames in order: %v", err)
+	}
+	if read(false, first, first) == nil {
+		t.Error("accepted a repeated frame")
+	}
+	if read(false, second) == nil {
+		t.Error("accepted a frame out of order")
+	}
+	if read(true, first) == nil {
+		t.Error("accepted its own frame reflected back")
+	}
 }

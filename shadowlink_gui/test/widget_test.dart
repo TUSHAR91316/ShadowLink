@@ -135,6 +135,88 @@ void main() {
       await tester.pump(const Duration(seconds: 3));
     });
 
+    Future<void> showConnected(WidgetTester tester, NodeStats stats,
+        {AppSettings settings = const AppSettings(), Size? size}) async {
+      _setSize(tester, size ?? const Size(1280, 1200));
+      await tester.pumpWidget(_app(const DashboardScreen()));
+      final d = DaemonService();
+      d.runningSettings = settings;
+      d.statsNotifier.value = stats;
+      d.statusNotifier.value = DaemonStatus.connected;
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    }
+
+    Future<void> disconnect(WidgetTester tester) async {
+      DaemonService().statusNotifier.value = DaemonStatus.disconnected;
+      await tester.pump(const Duration(seconds: 3));
+    }
+
+    for (final (name, size) in const [
+      ('wide', Size(1280, 1200)),
+      ('narrow', Size(400, 2400)),
+    ]) {
+      testWidgets('no relay online: warns and drops the relay hop ($name)',
+          (tester) async {
+        final layers = name == 'wide' ? 'Relay layer' : '2 layers';
+        await showConnected(tester, const NodeStats(phase: 'ready'),
+            size: size);
+        expect(find.text('Relay'), findsOneWidget);
+        expect(find.text(layers), findsOneWidget);
+        expect(find.text('Sees the site, not your IP'), findsOneWidget);
+        expect(find.textContaining('No relay is online'), findsNothing);
+
+        DaemonService().statsNotifier.value =
+            const NodeStats(phase: 'ready', noRelay: true);
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Connected without a relay'), findsOneWidget);
+        expect(find.textContaining('No relay is online'), findsOneWidget);
+        expect(find.textContaining('not hidden from the exit'), findsOneWidget);
+        expect(find.text('Relay'), findsNothing);
+        expect(find.text(layers), findsNothing);
+        expect(find.text('Sees the site, not your IP'), findsNothing);
+        expect(find.text('Sees your IP and the site'), findsOneWidget);
+        await disconnect(tester);
+      });
+    }
+
+    testWidgets('direct mode does not also show the no-relay warning',
+        (tester) async {
+      await showConnected(
+          tester, const NodeStats(phase: 'ready', direct: true, noRelay: true));
+      expect(find.text('Connected directly'), findsOneWidget);
+      expect(find.textContaining('No relay is online'), findsNothing);
+      await disconnect(tester);
+    });
+
+    testWidgets('says the system proxy is set only when it really is',
+        (tester) async {
+      final claim = find.textContaining('The system proxy points at');
+      final failed = find.textContaining('system proxy could not be set');
+
+      await showConnected(tester,
+          const NodeStats(phase: 'ready', socksPort: 1090, proxySet: true));
+      expect(claim, findsOneWidget);
+      expect(failed, findsNothing);
+
+      DaemonService().statsNotifier.value =
+          const NodeStats(phase: 'ready', socksPort: 1090);
+      await tester.pump();
+      expect(claim, findsNothing);
+      expect(failed, findsOneWidget);
+      expect(find.textContaining('at 127.0.0.1:1090 by hand'), findsOneWidget);
+      await disconnect(tester);
+    });
+
+    testWidgets('no proxy warning when the setting is off', (tester) async {
+      await showConnected(tester, const NodeStats(phase: 'ready'),
+          settings: const AppSettings(systemProxy: false));
+      expect(
+          find.textContaining('system proxy could not be set'), findsNothing);
+      await disconnect(tester);
+    });
+
     testWidgets('error state explains the problem and links to settings',
         (tester) async {
       _setSize(tester, const Size(400, 900));

@@ -16,25 +16,18 @@ import (
 
 	"golang.org/x/net/proxy"
 
+	ic "github.com/libp2p/go-libp2p/core/crypto"
 	libp2pnet "github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/shadowlink/core/internal/config"
 	"github.com/shadowlink/core/internal/crypto"
 	"github.com/shadowlink/core/internal/discovery"
+	"github.com/shadowlink/core/internal/pipe"
 )
 
 // handshakeReadBuffer is the size of the buffer that captures control lines and
 // any payload bytes the peer pipelined behind them.
 const handshakeReadBuffer = 256
-
-// copyBufferPool recycles 32 KiB I/O buffers across all active bridge tunnels,
-// significantly reducing garbage collection overhead during high-concurrency routing.
-var copyBufferPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 32*1024)
-		return &b
-	},
-}
 
 // ─── Tor egress ──────────────────────────────────────────────────────────────
 //
@@ -55,9 +48,9 @@ const defaultTorAddr = "127.0.0.1:9050"
 
 // egressDialTimeout bounds the outbound dial from the exit to its target. It
 // is longer than the handshake timeout because a cold Tor circuit (new guard +
-// middle + exit relay selection) can take well over 15 seconds to build, while
-// direct dials complete far below it.
-const egressDialTimeout = 30 * time.Second
+// middle + exit relay selection) can take well over 15 seconds to build, but
+// short enough that the entry, which waits for the result, still gets it.
+const egressDialTimeout = 20 * time.Second
 
 var (
 	torOnce       sync.Once
@@ -238,7 +231,7 @@ func HandleStream(ctx context.Context, s libp2pnet.Stream, role string, ds *disc
 	case config.ConnectHeader:
 		// Exit mode: upstream (relay or direct entry) wants us to reach an internet host.
 		// The destination arrives encrypted after the handshake, inside handleExit.
-		handleExit(ctx, bs)
+		handleExit(ctx, bs, ds.Host.Peerstore().PrivKey(ds.Host.ID()))
 
 	default:
 		log.Printf("Handler: unknown protocol header %q from %s — dropping stream", firstLine, s.Conn().RemotePeer())
@@ -259,11 +252,6 @@ func handleRelay(ctx context.Context, s libp2pnet.Stream, ds *discovery.Discover
 
 	_ = s.SetDeadline(time.Now().Add(handshakeTimeout))
 
-	// The entry gives up after handshakeTimeout, so bound the exit lookup, connect
-	// and stream setup by the same budget instead of the process-lifetime ctx.
-	setupCtx, cancelSetup := context.WithTimeout(ctx, handshakeTimeout)
-	defer cancelSetup()
-
 	// Step 1: ECDH — relay is RESPONDER (reads entry's key first, then sends its own).
 	relayKey, err := crypto.RespondECDHWithInfo(rawReadWriter{s, s}, config.HKDFInfoRelay)
 	if err != nil {
@@ -271,6 +259,10 @@ func handleRelay(ctx context.Context, s libp2pnet.Stream, ds *discovery.Discover
 		_ = s.Reset()
 		return
 	}
+
+	// Give up before the entry does, so it can still try another path.
+	setupCtx, cancelSetup := context.WithTimeout(ctx, relayExtendTimeout)
+	defer cancelSetup()
 
 	// Step 2: Parse and resolve the exit peer ID.
 	exitID, err := peer.Decode(targetPeerID)
@@ -297,15 +289,9 @@ func handleRelay(ctx context.Context, s libp2pnet.Stream, ds *discovery.Discover
 		return
 	}
 
-	if err := ds.Host.Connect(setupCtx, exitAddrInfo); err != nil {
-		log.Printf("Relay: connect to exit %s failed: %v", exitID, err)
-		_ = s.Reset()
-		return
-	}
-
-	exitStream, err := ds.Host.NewStream(setupCtx, exitID, config.ProtocolID)
+	exitStream, err := openStream(setupCtx, ds, exitAddrInfo)
 	if err != nil {
-		log.Printf("Relay: open stream to exit %s failed: %v", exitID, err)
+		log.Printf("Relay: exit %s: %v", exitID, err)
 		_ = s.Reset()
 		return
 	}
@@ -319,7 +305,7 @@ func handleRelay(ctx context.Context, s libp2pnet.Stream, ds *discovery.Discover
 	// upstreamConn strips the outer relayKey layer from entry frames.
 	// The resulting inner ciphertext is forwarded byte-for-byte to exitStream.
 	// The exit node decrypts the inner exitKey layer — relay never sees plaintext.
-	upstreamConn := newLibP2PConn(streamAdapter{s}, [][]byte{relayKey})
+	upstreamConn := newLibP2PConn(streamAdapter{s}, relayKey, false)
 	log.Printf("Relay: circuit active — bridging entry <-> exit %s", exitID)
 
 	bridge(upstreamConn, streamAdapter{exitStream})
@@ -331,25 +317,25 @@ var exitControl = exitDialControl
 // handleExit implements the exit node's internet egress.
 //
 // Flow:
-//  1. ECDH handshake with upstream (relay or direct entry) → sessionKey.
+//  1. ECDH handshake with the entry → sessionKey, signed with this node's identity.
 //  2. Read the target record encrypted under sessionKey.
-//  3. Dial the target on the public internet using a context-aware dialer.
+//  3. Dial the target on the public internet and report the result to the entry.
 //  4. Proxy bidirectionally: encrypted dVPN ↔ plaintext internet.
 //
 // Destinations are deliberately not logged, so exit operators keep no record
 // of where peers' traffic goes.
-func handleExit(ctx context.Context, s libp2pnet.Stream) {
+func handleExit(ctx context.Context, s libp2pnet.Stream, identity ic.PrivKey) {
 	_ = s.SetDeadline(time.Now().Add(handshakeTimeout))
 
 	// Exit is always RESPONDER — reads the upstream peer's public key first.
-	sessionKey, err := crypto.RespondECDHWithInfo(rawReadWriter{s, s}, config.HKDFInfoExit)
+	sessionKey, err := crypto.RespondSignedECDH(rawReadWriter{s, s}, config.HKDFInfoExit, identity)
 	if err != nil {
 		log.Printf("Exit: ECDH handshake failed: %v", err)
 		_ = s.Reset()
 		return
 	}
 
-	wrapper := newLibP2PConn(streamAdapter{s}, [][]byte{sessionKey})
+	wrapper := newLibP2PConn(streamAdapter{s}, sessionKey, false)
 	targetAddr, err := readTargetRecord(wrapper)
 	if err != nil {
 		log.Printf("Exit: %v", err)
@@ -363,10 +349,20 @@ func handleExit(ctx context.Context, s libp2pnet.Stream) {
 	outConn, err := dialEgress(ctx, targetAddr)
 	if err != nil {
 		log.Printf("Exit: failed to dial target: %v", redactTarget(err, targetAddr))
-		_ = s.Reset()
+		status := egressTargetFailed
+		if _, probeErr := ProbeTorEgress(ctx); probeErr != nil {
+			status = egressDown
+		}
+		// Close, not Reset: a reset could discard the status before it is read.
+		_, _ = wrapper.Write([]byte{status})
 		return
 	}
 	defer outConn.Close()
+	if _, err := wrapper.Write([]byte{egressOK}); err != nil {
+		log.Printf("Exit: report to entry failed: %v", err)
+		_ = s.Reset()
+		return
+	}
 
 	log.Printf("Exit: circuit active")
 	bridge(wrapper, outConn)
@@ -459,34 +455,11 @@ func exitDialControl(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-// bridge proxies data bidirectionally between two net.Conn connections.
-// Two goroutines run io.CopyBuffer in parallel using pooled 32 KiB buffers.
-// When either direction closes or errors, both connections are closed to guarantee
-// the other goroutine terminates, preventing goroutine leaks.
+// bridge proxies data both ways between two connections and closes both.
 func bridge(a, b net.Conn) {
-	errc := make(chan error, 2)
-	copyDir := func(dst, src net.Conn) {
-		bufPtr := copyBufferPool.Get().(*[]byte)
-		defer copyBufferPool.Put(bufPtr)
-
-		_, err := io.CopyBuffer(dst, src, *bufPtr)
-		errc <- err
-	}
-
-	go copyDir(b, a) // a → b
-	go copyDir(a, b) // b → a
-
-	// Wait for the first direction to finish (normal on disconnect or error).
-	if err := <-errc; err != nil {
+	if err := pipe.Both(a, b); err != nil {
 		log.Printf("Bridge: circuit closed with error: %v", err)
 	}
-
-	// Forcibly close both to unblock the companion goroutine.
-	_ = a.Close()
-	_ = b.Close()
-
-	// Drain the second result to prevent a channel/goroutine leak.
-	<-errc
 }
 
 // readLineRaw reads one newline-terminated line from r one byte at a time.

@@ -9,9 +9,9 @@ import "time"
 // ProtocolID is the libp2p stream protocol identifier for ShadowLink.
 // Changing this is a breaking protocol change — all nodes must agree on the same value.
 //
-// v2 moved the exit target out of the plaintext CONNECT header and into an
-// exit-key-encrypted record, so relays can no longer read circuit destinations.
-const ProtocolID = "/shadowlink/2.0.0"
+// v3 authenticates the exit in its key exchange, numbers every frame, and makes
+// the exit report whether it reached the target.
+const ProtocolID = "/shadowlink/3.0.0"
 
 // ExtendHeader is the sentinel string written to a relay node, followed by the target exit node PeerID.
 const ExtendHeader = "EXTEND"
@@ -27,11 +27,11 @@ const ConnectHeader = "CONNECT"
 const TargetRecordSize = 512
 
 // RendezvousRelay is the DHT rendezvous key used by relay nodes to announce themselves.
-// Versioned with ProtocolID so v2 entries never select incompatible v1 nodes.
-const RendezvousRelay = "shadowlink-v2-relay"
+// Versioned with ProtocolID so entries never select incompatible older nodes.
+const RendezvousRelay = "shadowlink-v3-relay"
 
 // RendezvousExit is the DHT rendezvous key used by exit nodes to announce themselves.
-const RendezvousExit = "shadowlink-v2-exit"
+const RendezvousExit = "shadowlink-v3-exit"
 
 // ─── Node Roles ──────────────────────────────────────────────────────────────
 
@@ -57,10 +57,6 @@ const DefaultSOCKSPort = 1080
 // MaxFrameSize caps individual encrypted frames at 128 KiB to prevent OOM-DoS attacks.
 const MaxFrameSize = 128 * 1024
 
-// HKDFInfo is the legacy domain-separation label used during HKDF-SHA256 key derivation.
-// Deprecated: Use HKDFInfoRelay or HKDFInfoExit for explicit domain separation across circuit hops.
-const HKDFInfo = "shadowlink/v1/session-key"
-
 // HKDFInfoRelay is the domain-separation label used during HKDF-SHA256 key derivation for relay hops.
 const HKDFInfoRelay = "shadowlink-v2-relay-key"
 
@@ -77,11 +73,14 @@ const DefaultConnectionTimeout = 30 * time.Second
 // consume the whole circuit-building budget.
 const PeerLookupTimeout = 15 * time.Second
 
-// RelayLookupTimeout bounds how long circuit building waits for relay-role nodes
-// before falling back to a direct Entry→Exit circuit. Relay discovery runs
-// concurrently with exit discovery; when no ShadowLink relay nodes are
-// announcing, this prevents a full PeerLookupTimeout stall on every dial.
-const RelayLookupTimeout = 3 * time.Second
+// PeerConnectTimeout bounds connecting to one peer. A peer behind a strict NAT is
+// reachable only through a helper node, and opening a stream then waits for a
+// direct connection that may never form; without this limit one such peer would
+// use up the whole DefaultConnectionTimeout.
+const PeerConnectTimeout = 6 * time.Second
+
+// ExitProbeInterval is how often an exit node checks that its egress still works.
+const ExitProbeInterval = 30 * time.Second
 
 // AnnounceRetryInterval is how long a relay/exit node waits before retrying a
 // failed DHT advertisement (e.g. when the routing table is still empty at startup).

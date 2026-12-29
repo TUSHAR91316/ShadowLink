@@ -34,6 +34,7 @@ class ShadowLinkVpnService : VpnService() {
         const val ACTION_STOP = "com.shadowlink.action.STOP"
         const val EXTRA_PORT = "port"
         const val EXTRA_VPN = "vpn"
+        const val EXTRA_GENERATION = "generation"
 
         private const val CHANNEL_ID = "shadowlink_connection"
         private const val NOTIFICATION_ID = 1080
@@ -50,42 +51,75 @@ class ShadowLinkVpnService : VpnService() {
         var node: MobileNode? = null
             private set
 
-        @Volatile
-        var vpnActive: Boolean = false
-            private set
-
         /**
          * Called on the main thread when a start attempt finishes (error is null
-         * on success) and with ("stopped", null) when the connection ends.
+         * on success) and with ("stopped", null) when the connection or a start
+         * attempt is stopped.
          */
         @Volatile
         var listener: ((event: String, error: String?) -> Unit)? = null
+
+        /** Counts stops. A start whose generation is no longer current was cancelled. */
+        @Volatile
+        var generation = 0
+            private set
+
+        /** The instance that owns the current connection or start attempt (main thread only). */
+        private var current: ShadowLinkVpnService? = null
+
+        // One thread for engine calls keeps start and stop strictly ordered. It is
+        // process-wide because a cancelled start can outlive its service instance.
+        private val engine = Executors.newSingleThreadExecutor()
+        private val main = Handler(Looper.getMainLooper())
+
+        /** Main thread only. Ends the connection or start attempt, whatever stage it is in. */
+        fun stop() {
+            generation++
+            engine.execute {
+                val n = node
+                node = null
+                n?.stop()
+            }
+            current?.release()
+            current = null
+            // Sent now, not after the engine stops, so it cannot arrive during a newer start.
+            listener?.invoke("stopped", null)
+        }
     }
 
-    // One thread for engine calls keeps start and stop strictly ordered.
-    private val engine = Executors.newSingleThreadExecutor()
-    private val main = Handler(Looper.getMainLooper())
+    private var lastStartId = 0
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {
-                shutdown()
-                return START_NOT_STICKY
+                stop()
+                stopSelf(startId)
             }
             ACTION_START -> {
-                // Android requires startForeground within a few seconds of starting.
+                // Android requires startForeground within a few seconds of starting,
+                // even when the start was cancelled before it got here.
                 startInForeground()
+                val gen = intent.getIntExtra(EXTRA_GENERATION, 0)
+                if (gen != generation) {
+                    release()
+                    return START_NOT_STICKY
+                }
+                current = this
                 val port = intent.getLongExtra(EXTRA_PORT, Mobile.defaultSOCKSPort())
                 val wantVpn = intent.getBooleanExtra(EXTRA_VPN, true)
-                engine.execute { start(port, wantVpn) }
+                engine.execute { start(port, wantVpn, gen) }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun start(port: Long, wantVpn: Boolean) {
+    private fun start(port: Long, wantVpn: Boolean, gen: Int) {
+        if (gen != generation) return
         try {
             val n = node ?: Mobile.startEntryNode(port).also { node = it }
+            // Cancelled meanwhile: stop() has queued the task that stops this node.
+            if (gen != generation) return
             if (wantVpn && !n.isVPNActive) {
                 val tun = Builder()
                     .setSession("ShadowLink")
@@ -110,42 +144,38 @@ class ShadowLinkVpnService : VpnService() {
                     )
                 // The Go engine takes ownership of the descriptor and closes it.
                 n.startVPN(tun.detachFd().toLong(), MTU.toLong())
-                vpnActive = true
             }
-            updateNotification()
-            post("started", null)
+            main.post {
+                if (gen == generation) {
+                    updateNotification()
+                    listener?.invoke("started", null)
+                }
+            }
         } catch (e: Exception) {
-            post("started", e.message ?: e.toString())
-            shutdown()
+            main.post {
+                if (gen == generation) {
+                    listener?.invoke("started", e.message ?: e.toString())
+                    stop()
+                }
+            }
         }
     }
 
     /** Called when the user turns the VPN off in system settings or another VPN starts. */
     override fun onRevoke() {
-        shutdown()
+        // Android may call this on a binder thread.
+        main.post { if (current === this) stop() }
     }
 
     override fun onDestroy() {
-        shutdown()
-        engine.shutdown()
+        if (current === this) stop()
         super.onDestroy()
     }
 
-    private fun shutdown() {
-        val n = node
-        node = null
-        val wasRunning = n != null || vpnActive
-        vpnActive = false
-        engine.execute {
-            n?.stop()
-            if (wasRunning) post("stopped", null)
-        }
+    /** Drops the notification and the service, unless a newer start is already on its way. */
+    private fun release() {
         stopForegroundCompat()
-        stopSelf()
-    }
-
-    private fun post(event: String, error: String?) {
-        main.post { listener?.invoke(event, error) }
+        stopSelf(lastStartId)
     }
 
     // ─── Notification ──────────────────────────────────────────────────────────
@@ -192,7 +222,7 @@ class ShadowLinkVpnService : VpnService() {
 
         val text = when {
             connecting -> "Joining the network…"
-            vpnActive -> "All apps are routed through ShadowLink"
+            node?.isVPNActive == true -> "All apps are routed through ShadowLink"
             else -> "Local proxy on 127.0.0.1:${node?.socksPort() ?: Mobile.defaultSOCKSPort()}"
         }
 

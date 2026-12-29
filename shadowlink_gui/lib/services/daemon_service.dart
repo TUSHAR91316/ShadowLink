@@ -55,12 +55,27 @@ class DaemonService {
   Timer? _mobilePoll;
   bool _mobileStarted = false;
   bool _stopping = false;
+
+  /// Changes on every start and stop, so a start that was cancelled while it
+  /// was waiting can tell that its result no longer counts.
+  int _startId = 0;
+
+  /// The proxy reset after a crash. A new start waits for it, or the late reset
+  /// would switch off the proxy the new engine just set.
+  Future<void>? _proxyReset;
   DateTime? _lastSampleAt;
   final List<String> _recentErrors = [];
 
   static const MethodChannel _mobileChannel = MethodChannel(kDaemonChannel);
 
-  static bool get isMobile => Platform.isAndroid || Platform.isIOS;
+  @visibleForTesting
+  static bool? debugIsMobile;
+
+  @visibleForTesting
+  static String? debugBinaryPath;
+
+  static bool get isMobile =>
+      debugIsMobile ?? (Platform.isAndroid || Platform.isIOS);
 
   /// Relay and exit roles need a reachable, always-on host; the mobile engine
   /// only exposes the entry role.
@@ -122,6 +137,7 @@ class DaemonService {
 
   Future<void> startDaemon() async {
     if (isRunning || _stopping) return;
+    _startId++;
     errorNotifier.value = null;
     _recentErrors.clear();
     statsNotifier.value = NodeStats.empty;
@@ -137,6 +153,7 @@ class DaemonService {
   }
 
   Future<void> stopDaemon() async {
+    _startId++;
     _connectionTimeout?.cancel();
     if (isMobile) {
       await _stopMobileDaemon();
@@ -153,6 +170,7 @@ class DaemonService {
   Future<void> shutdown() async {
     if (isMobile) return;
     if (_process != null) await stopDaemon();
+    await _proxyReset;
   }
 
   // ─── Shared helpers ─────────────────────────────────────────────────────────
@@ -246,6 +264,7 @@ class DaemonService {
 
   Future<void> _startMobileDaemon() async {
     if (_mobileStarted) return;
+    final id = _startId;
     await _attachMobile();
     statusNotifier.value = DaemonStatus.connecting;
     final vpn = supportsDeviceVpn && settings.deviceVpn;
@@ -258,6 +277,7 @@ class DaemonService {
         kArgPort: settings.socksPort,
         kArgVpn: vpn,
       }).timeout(kMobileStartTimeout);
+      if (id != _startId) return;
       if (started == true) {
         _mobileStarted = true;
         _appendLog(vpn
@@ -269,15 +289,23 @@ class DaemonService {
         _fail('The engine did not start. Try again.');
       }
     } on TimeoutException {
+      if (id != _startId) return;
       _fail(
           'Joining the network took too long. Check your internet connection and try again.');
       await _stopMobileDaemon(keepError: true);
     } on PlatformException catch (e) {
+      if (id != _startId) return;
+      if (e.code == 'CANCELLED') {
+        // Stopped from outside the app, such as the notification.
+        statusNotifier.value = DaemonStatus.disconnected;
+        return;
+      }
       _appendLog('Engine error: ${e.message}\n');
       _fail(e.code == 'VPN_DENIED'
           ? (e.message ?? 'Android did not allow the VPN.')
           : describeError(e.message ?? ''));
     } on MissingPluginException {
+      if (id != _startId) return;
       _fail(
           'The ShadowLink engine is missing from this build. Rebuild the app with the gomobile library.');
     }
@@ -313,6 +341,7 @@ class DaemonService {
 
   Future<void> _startDesktopDaemon() async {
     if (_process != null) return;
+    final id = _startId;
 
     final binPath = resolveBinaryPath();
     if (binPath == null) {
@@ -330,30 +359,20 @@ class DaemonService {
     _connectionTimeout = Timer(kConnectionTimeout, () async {
       if (statusNotifier.value == DaemonStatus.connecting) {
         _appendLog('Startup timed out.\n');
-        await _stopDesktopDaemon();
+        await stopDaemon();
         _fail(
             'Joining the network took too long. Check your internet connection or firewall, then try again.');
       }
     });
 
-    final s = settings;
-    final args = <String>[
-      if (s.isEntry) '--entry',
-      if (s.isRelay) '--relay',
-      if (s.isExit) '--exit',
-      '--socks',
-      '${s.socksPort}',
-      if (s.isEntry && s.systemProxy && supportsSystemProxy) '--sysproxy',
-      '--accept-eula',
-      '--gui',
-    ];
+    final args = daemonArgs(settings);
 
     try {
-      final process = await Process.start(
-        binPath,
-        args,
-        workingDirectory: (await _workingDirectory()) ?? p.dirname(binPath),
-      );
+      final workDir = (await _workingDirectory()) ?? p.dirname(binPath);
+      await _proxyReset;
+      if (id != _startId) return;
+      final process =
+          await Process.start(binPath, args, workingDirectory: workDir);
       _process = process;
 
       void onLine(String line) {
@@ -393,6 +412,8 @@ class DaemonService {
         if (code == 0 || _stopping) {
           statusNotifier.value = DaemonStatus.disconnected;
         } else {
+          // A crashed engine skips its cleanup.
+          _proxyReset = _resetSystemProxy();
           final last = _recentErrors.isNotEmpty ? _recentErrors.last : '';
           _fail(describeError(last));
         }
@@ -401,6 +422,34 @@ class DaemonService {
       _process = null;
       _appendLog('Failed to start daemon: ${e.message}\n');
       _fail(describeError(e.message));
+    }
+  }
+
+  @visibleForTesting
+  static List<String> daemonArgs(AppSettings s) => [
+        if (s.isEntry) '--entry',
+        if (s.isRelay) '--relay',
+        if (s.isExit) '--exit',
+        // A client only dials out, so any free port will do.
+        if (s.isEntry && !s.isRelay && !s.isExit) ...['--port', '0'],
+        '--socks',
+        '${s.socksPort}',
+        if (s.isEntry && s.systemProxy && supportsSystemProxy) '--sysproxy',
+        '--accept-eula',
+        '--gui',
+      ];
+
+  /// Switches the system proxy off for an engine that ended without doing so.
+  Future<void> _resetSystemProxy() async {
+    final ran = runningSettings;
+    final bin = resolveBinaryPath();
+    if (ran != null && ran.isEntry && ran.systemProxy && bin != null) {
+      try {
+        await Process.run(bin, ['--reset-proxy']);
+        _appendLog('System proxy restored.\n');
+      } catch (e) {
+        _appendLog('Failed to restore the system proxy: $e\n');
+      }
     }
   }
 
@@ -429,16 +478,7 @@ class DaemonService {
     if (!exited) {
       process.kill();
       // A killed process skips its cleanup, so restore the proxy explicitly.
-      final ran = runningSettings;
-      final bin = resolveBinaryPath();
-      if (ran != null && ran.isEntry && ran.systemProxy && bin != null) {
-        try {
-          await Process.run(bin, ['--reset-proxy']);
-          _appendLog('System proxy restored.\n');
-        } catch (e) {
-          _appendLog('Failed to restore the system proxy: $e\n');
-        }
-      }
+      await _resetSystemProxy();
     }
 
     if (identical(_process, process)) _process = null;
@@ -469,9 +509,14 @@ class DaemonService {
   /// Turns raw engine errors into a sentence that says what happened and what to do.
   static String describeError(String raw) {
     final l = raw.toLowerCase();
-    if (l.contains('address already in use') ||
+    final portBusy = l.contains('address already in use') ||
         l.contains('only one usage of each socket address') ||
-        l.contains('bind')) {
+        l.contains('bind');
+    if (l.contains('failed to listen on any addresses') ||
+        (portBusy && l.contains('libp2p host'))) {
+      return 'Port $kP2PPort is used by another app, and relay and exit nodes need it. Close that app, then try again.';
+    }
+    if (portBusy) {
       return 'The proxy port is already in use by another app. Choose a different port in Settings, or close the other app.';
     }
     if (l.contains('no exit nodes')) {
@@ -497,6 +542,15 @@ class DaemonService {
   /// Like [describeError], for a circuit failure while the node keeps running.
   static String describeCircuitError(String raw) {
     final l = raw.toLowerCase();
+    if (l.contains('the exit could not reach this site')) {
+      return 'The exit node could not reach a site you opened. The site may be down or may block the exit. ShadowLink itself is working.';
+    }
+    if (l.contains('the exit has no internet access')) {
+      return 'The exit nodes that were tried have no internet access right now. ShadowLink will try others.';
+    }
+    if (l.contains('no relay could carry this connection')) {
+      return 'No relay could carry the last connection, so it was stopped. Skipping the relay would show your IP address to the exit. Try again in a moment.';
+    }
     if (l.contains('no exit nodes')) {
       return 'No exit nodes found yet. Sites will load once an exit node comes online.';
     }
@@ -531,7 +585,9 @@ class DaemonService {
   }
 
   /// Finds the daemon binary, or returns null if none exists.
-  String? resolveBinaryPath() => findBinary(
+  String? resolveBinaryPath() =>
+      debugBinaryPath ??
+      findBinary(
         executablePath: Platform.resolvedExecutable,
         override: Platform.environment[kDaemonBinaryEnvVar],
         bundledName: _bundledName(),

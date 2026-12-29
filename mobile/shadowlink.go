@@ -54,8 +54,8 @@ func StartEntryNode(socksPort int64) (*MobileNode, error) {
 	}
 
 	stats := &telemetry.Stats{}
-	dialer := stats.WrapDialer(func(dialCtx context.Context, netwk, addr string) (net.Conn, error) {
-		return network.DialCircuit(dialCtx, ds, netwk, addr)
+	dialer := stats.WrapDialer(func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+		return network.DialCircuit(dialCtx, ds, addr, stats.SetNoRelay)
 	})
 
 	proxy, err := socks5.NewServer(int(socksPort), socks5.DialerFunc(dialer))

@@ -91,14 +91,28 @@ class _Hero extends StatelessWidget {
             ? 'Serving the network'
             : stats.direct
                 ? 'Connected directly'
-                : 'Connected',
+                : stats.noRelay
+                    ? 'Connected without a relay'
+                    : 'Connected',
         DaemonStatus.connecting => 'Joining the network…',
         DaemonStatus.error => 'Couldn’t connect',
         DaemonStatus.disconnected => 'Not connected',
       };
 
+  int get _port => stats.socksPort > 0 ? stats.socksPort : settings.socksPort;
+
+  /// How traffic gets into ShadowLink while connected as a client.
+  String get _routing {
+    if (stats.vpn || (DaemonService.supportsDeviceVpn && settings.deviceVpn)) {
+      return 'Every app on this phone now goes through ShadowLink. Website names are looked up by the exit node.';
+    }
+    if (stats.proxySet) {
+      return 'The system proxy points at 127.0.0.1:$_port. Apps that follow it, including most browsers, now go through ShadowLink.';
+    }
+    return 'The local proxy is on 127.0.0.1:$_port. Point your apps at it to route them through ShadowLink.';
+  }
+
   String get _detail {
-    final port = stats.socksPort > 0 ? stats.socksPort : settings.socksPort;
     switch (status) {
       case DaemonStatus.connected:
         if (!settings.isEntry) {
@@ -107,14 +121,9 @@ class _Hero extends StatelessWidget {
         if (stats.direct) {
           return 'Your browsing works, but it is not hidden: no other exit node is online, so this device’s traffic goes straight out from your own IP.';
         }
-        if (stats.vpn ||
-            (DaemonService.supportsDeviceVpn && settings.deviceVpn)) {
-          return 'Every app on this phone now goes through ShadowLink. Website names are looked up by the exit node.';
-        }
-        if (settings.systemProxy && DaemonService.supportsSystemProxy) {
-          return 'The system proxy points at 127.0.0.1:$port. Apps that follow it, including most browsers, now go through ShadowLink.';
-        }
-        return 'The local proxy is on 127.0.0.1:$port. Point your apps at it to route them through ShadowLink.';
+        return stats.noRelay
+            ? 'Your IP address is not hidden from the exit node right now. $_routing'
+            : _routing;
       case DaemonStatus.connecting:
         return stats.peers > 0
             ? 'Found ${stats.peers} peers. Finishing setup…'
@@ -180,29 +189,56 @@ class _Hero extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 24),
-        if (status == DaemonStatus.error && error != null)
-          NoticeBanner(
-            message: error!,
-            action: error!.contains('Settings')
-                ? TextButton(
-                    onPressed: onOpenSettings, child: const Text('Settings'))
-                : null,
-          ),
-        if (status == DaemonStatus.connected &&
-            settings.isEntry &&
-            stats.direct)
-          const NoticeBanner(
-            message:
-                'This device is the only exit node online, and a circuit never uses your own node as its exit. Sites see your real IP until another exit joins. ShadowLink checks every 30 seconds and switches back to circuits on its own.',
-            color: AppTheme.busy,
-            icon: Icons.visibility_outlined,
-          ),
-        if (circuitWarning != null)
-          NoticeBanner(
-            message: circuitWarning,
-            color: AppTheme.busy,
-            icon: Icons.info_outline_rounded,
-          ),
+        Column(
+          spacing: 10,
+          children: [
+            if (status == DaemonStatus.error && error != null)
+              NoticeBanner(
+                message: error!,
+                action: error!.contains('Settings')
+                    ? TextButton(
+                        onPressed: onOpenSettings,
+                        child: const Text('Settings'))
+                    : null,
+              ),
+            if (status == DaemonStatus.connected &&
+                settings.isEntry &&
+                stats.direct)
+              const NoticeBanner(
+                message:
+                    'This device is the only exit node online, and a circuit never uses your own node as its exit. Sites see your real IP until another exit joins. ShadowLink checks every 30 seconds and switches back to circuits on its own.',
+                color: AppTheme.busy,
+                icon: Icons.visibility_outlined,
+              ),
+            if (status == DaemonStatus.connected &&
+                settings.isEntry &&
+                stats.noRelay &&
+                !stats.direct)
+              const NoticeBanner(
+                message:
+                    'No relay is online, so connections go straight to the exit. The exit can see both this device’s IP address and the sites you visit until a relay joins.',
+                color: AppTheme.busy,
+                icon: Icons.visibility_outlined,
+              ),
+            if (status == DaemonStatus.connected &&
+                settings.isEntry &&
+                settings.systemProxy &&
+                DaemonService.supportsSystemProxy &&
+                !stats.proxySet)
+              NoticeBanner(
+                message:
+                    'The system proxy could not be set, so browsers are not routed through ShadowLink yet. Point your apps at 127.0.0.1:$_port by hand.',
+                color: AppTheme.busy,
+                icon: Icons.info_outline_rounded,
+              ),
+            if (circuitWarning != null)
+              NoticeBanner(
+                message: circuitWarning,
+                color: AppTheme.busy,
+                icon: Icons.info_outline_rounded,
+              ),
+          ],
+        ),
       ],
     );
   }
@@ -335,7 +371,8 @@ class _Details extends StatelessWidget {
                 fontWeight: FontWeight.w600,
               ),
             ),
-            child: CircuitPath(active: live),
+            child: CircuitPath(
+                active: live, noRelay: live && stats.noRelay && !stats.direct),
           ),
         if (settings.isEntry) ...[
           const SizedBox(height: 16),
